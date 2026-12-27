@@ -1,0 +1,1 @@
+Design independent HTTP acceptance cases for successful create, invalid input, deletion, category grouping and month boundaries. Use the fixed runner to observe results. Submit the case suite. The independent verifier owns the verdict.

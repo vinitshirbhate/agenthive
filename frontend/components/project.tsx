@@ -1,0 +1,407 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { FormEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, CircleStop, Download, FileCode2, GitCommitHorizontal,
+  Inbox, ListChecks, Pause, Play, Send, Users } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { active, api, Decision, LogEvent, post, Project, response, roles, statuses, supabase } from "@/lib/hive";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { ErrorNotice, EvidenceSheet, Status } from "./feedback";
+
+const channels = {team:"Team",builds:"Builds",checks:"Checks"};
+const eventNames:Record<string,string> = {
+  "project.created":"Draft created", "plan.prepared":"Plan prepared", "recruitment.started":"Recruitment started",
+  "decision.recorded":"Candidate comparison recorded", "agent.invited":"Invitation sent", "agent.joined":"Agent joined",
+  "agent.declined":"Invitation declined", "project.running":"Team started", "artifact.submitted":"Artifact submitted",
+  "verification.started":"Independent verification started", "check.passed":"Independent verification passed",
+  "check.failed":"Independent verification found a failure", "trust.updated":"Reputation updated",
+  "project.delivered":"Verified revision delivered", "project.blocked":"Project needs attention", "project.stopped":"Project stopped",
+  "repair.started":"Replacement started with retained artifacts",
+  "project.paused":"Project paused", "message.sent":"Message"
+};
+const feature:Record<string,string> = {relevance:"Relevance",proficiency:"Proficiency",reputation:"Reputation",
+  compatibility:"Compatibility",collaboration:"Collaboration",capacity:"Capacity"};
+
+function CompareView({decision}:{decision:Decision}) {
+  const winner = decision.candidates.find(row=>row.id===decision.winner_id);
+  const runner = decision.candidates.find(row=>row.id===decision.runner_up_id);
+  return <div className="evidence-stack">
+    <p>{decision.policy_version} · {decision.candidates.length} candidates</p>
+    {winner ? <h3>{winner.name} ranked first{runner ? ` by ${((winner.score ?? 0)-(runner.score ?? 0)).toFixed(2)} points` : ""}</h3> :
+      <h3>No eligible candidate</h3>}
+    {runner && <section><h3>Compared with {runner.name}</h3><dl className="facts">
+      {Object.entries(decision.weighted_differences).sort((a,b)=>Math.abs(b[1])-Math.abs(a[1])).map(([key,delta])=>
+        <div key={key}><dt>{feature[key]}</dt><dd>{delta>0?"+":""}{delta.toFixed(2)}</dd></div>)}
+    </dl></section>}
+    {decision.candidates.map(candidate=><section className="panel padded" key={candidate.id}>
+      <div className="spread"><Link className="text-link" href={`/agents/${candidate.agent_id}`}>{candidate.name}<ArrowUpRight size={13}/></Link>
+        <Badge variant="outline">{candidate.score?.toFixed(2) ?? "Ineligible"}</Badge></div>
+      {candidate.exclusions.length ? <ul className="plain-list">{candidate.exclusions.map(value=><li key={value}>{value}</li>)}</ul> :
+        <><p>{candidate.matched.join(" · ")}</p><p>{candidate.outcome_count} scored outcomes</p>
+          <dl className="facts">{Object.entries(candidate.parts ?? {}).map(([key,value])=>
+            <div key={key}><dt>{feature[key]}</dt><dd>{value.toFixed(2)}</dd></div>)}</dl></>}
+      <p className="mono break">{candidate.evidence_id}</p>
+    </section>)}
+  </div>;
+}
+
+export function ProjectView({id,section,token}:{id:string;section:string;token:string}) {
+  const router = useRouter();
+  const path = `/projects/${id}`;
+  const [project,setProject] = useState<Project>();
+  const [events,setEvents] = useState<LogEvent[]>([]);
+  const [channel,setChannel] = useState("all");
+  const [error,setError] = useState("");
+  const [offline,setOffline] = useState(false);
+  const [busy,setBusy] = useState(false);
+  const [drawer,setDrawer] = useState<{title:string;body:ReactNode}>();
+  const [viewed,setViewed] = useState(0);
+  const opener = useRef<HTMLElement|null>(null);
+  const feed = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const lastSeq = useRef(0);
+  const refreshing = useRef(false);
+  const refresh = useCallback(async () => {
+    if (refreshing.current) return;
+    refreshing.current = true;
+    try {
+      const upcoming = await api<Project>(path,token);
+      const collected:LogEvent[] = [];
+      while (lastSeq.current < upcoming.last_sequence || lastSeq.current === 0) {
+        const batch = await api<LogEvent[]>(`${path}/events?after=${lastSeq.current}`,token);
+        if (!batch.length) break;
+        collected.push(...batch);
+        lastSeq.current = batch[batch.length-1].seq;
+      }
+      setProject(upcoming);
+      if (collected.length) setEvents(old=>[...old,...collected]);
+      setOffline(false);
+    } catch {
+      setOffline(true);
+    } finally {refreshing.current=false;}
+  },[path,token]);
+  useEffect(() => {
+    void refresh();
+    const timer = window.setInterval(()=>void refresh(),1400);
+    const realtime = supabase?.channel(`project-${id}`).on("postgres_changes",{
+      event:"INSERT",schema:"public",table:"events",filter:`project_id=eq.${id}`
+    },()=>void refresh()).subscribe();
+    return ()=>{window.clearInterval(timer);if (realtime) void supabase?.removeChannel(realtime);};
+  },[id,refresh]);
+  useEffect(()=>{
+    if (section==="team" && new URLSearchParams(window.location.search).get("follow")==="1"
+      && ["running","verifying","delivered"].includes(project?.status ?? "")) {
+      router.replace(`${path}/workspace`);
+    }
+  },[path,project?.status,router,section]);
+  function show(title:string,body:ReactNode,source?:HTMLElement) {
+    opener.current = source ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    setDrawer({title,body});
+  }
+  function close() {
+    setDrawer(undefined);
+    requestAnimationFrame(()=>opener.current?.focus());
+  }
+  async function command(name:string,body:unknown={},destination?:string) {
+    if (busy) return false;
+    setBusy(true);setError("");
+    try {
+      await api(`${path}/${name}`,token,post(body));
+      await refresh();
+      if (destination) router.push(`${path}/${destination}`);
+      return true;
+    } catch (error) {setError((error as Error).message);return false;}
+    finally {setBusy(false);}
+  }
+  async function openArtifact(id:string,file:string,source:HTMLElement) {
+    try {
+      const artifact = await api<{data:unknown;digest:string}>(`${path}/artifacts/${id}`,token);
+      show(file,<><p className="mono break">{artifact.digest}</p><pre>{JSON.stringify(artifact.data,null,2)}</pre></>,source);
+    } catch (error) {setError((error as Error).message);}
+  }
+  const latestCheck = events.findLast(event=>event.kind==="check.passed" || event.kind==="check.failed");
+  const filtered = events.filter(event=>channel==="all"||event.channel===channel);
+  const newest = filtered.at(-1)?.seq ?? 0;
+  const unread = filtered.filter(event=>event.seq>viewed).length;
+  useEffect(()=>{
+    if (feed.current && following.current) {
+      feed.current.scrollTop=feed.current.scrollHeight;
+      setViewed(newest);
+    }
+  },[newest,section]);
+  const opened = project && (active.includes(project.status) || ["planning","blocked","stop_unconfirmed"].includes(project.status));
+  const lastUpdate = events.at(-1)?.created_at;
+  return <main className={section==="workspace" ? "workspace-wrap page" : "wrap page"}>
+    <Link href="/projects" className="text-link back"><ArrowLeft size={15}/>Projects</Link>
+    {error && <ErrorNotice message={error}/>}
+    {!project && <div className="empty-row">{offline ? "Project unavailable. Reconnecting…" : "Loading the project…"}</div>}
+    {project && <>
+      <div className="page-head project-head">
+        <div><div className="chips"><Status value={project.status}/><Badge variant="outline">{project.mode === "live" ? "Live agents" : "Replay"}</Badge></div>
+          <h1>{project.spec.goal ?? project.brief}</h1></div>
+        <div className="toolbar">
+          {project.status==="paused" && <Button variant="outline" onClick={()=>void command("resume")} disabled={busy}><Play data-icon="inline-start"/>Resume</Button>}
+          {["recruiting","running","verifying"].includes(project.status) && <Button variant="outline" onClick={()=>void command("pause")} disabled={busy}><Pause data-icon="inline-start"/>Pause</Button>}
+          {opened && <Button variant="outline" className="stop-button" onClick={()=>void command("stop")} disabled={busy || project.status==="stopping"}><CircleStop data-icon="inline-start"/>Stop project</Button>}
+        </div>
+      </div>
+      <p className="sr-only" aria-live="polite">{statuses[project.status] ?? project.status}</p>
+      {offline && <div className="connection" role="status">Reconnecting{lastUpdate ? ` · Last update ${new Date(lastUpdate).toLocaleTimeString()}` : ""}</div>}
+      {!(["brief","plan"].includes(section)) && <nav className="project-nav" aria-label="Project">
+        {[["team","Recruitment"],["workspace","Workspace"],["review","Review"],["delivery","Delivery"]].map(([route,label])=>
+          <Link href={`${path}/${route}`} aria-current={section===route?"page":undefined} key={route}>{label}</Link>)}
+      </nav>}
+      {section==="brief" && <BriefForm brief={project.brief} categories={project.spec.categories?.join(", ")} busy={busy}
+        onSubmit={categories=>command("plan",{categories},"plan")}/>}
+      {section==="plan" && <section className="panel padded plan">
+        <h2>Confirm the plan</h2>
+        {project.spec.supported ? <>
+          <dl className="facts"><div><dt>Currency</dt><dd>{project.spec.currency}</dd></div><div><dt>Users</dt><dd>{project.spec.users}</dd></div>
+            <div><dt>Storage</dt><dd>{project.spec.storage}</dd></div><div><dt>Example categories</dt><dd>{project.spec.categories?.join(", ")}</dd></div></dl>
+          <h3>Acceptance checks</h3><ul className="check-list">{project.spec.acceptance?.map(check=><li key={check}><Check size={16}/>{check}</li>)}</ul>
+          <div className="toolbar"><Link className="text-link" href={`${path}/brief`}>Edit assumptions</Link>
+            <Button disabled={busy || project.status!=="planning"} onClick={()=>void command("start",{revision:project.revision},"team?follow=1")}>Start recruitment<ArrowRight data-icon="inline-end"/></Button></div>
+        </> : <>
+          <p>Execution supports expense trackers with monthly category totals. Use these steps to scope your brief.</p>
+          <ul className="check-list">{project.spec.acceptance?.map(check=><li key={check}><ArrowRight size={16}/>{check}</li>)}</ul>
+          <Link href="/" className="text-link">Start a new brief <ArrowRight size={15}/></Link>
+        </>}
+      </section>}
+      {section==="team" && <div className="team-board"><Team project={project} onDecision={(decision,source)=>show("Why this agent?",<CompareView decision={decision}/>,source)}/>
+        {project.status==="blocked" && <Retry project={project} events={events} busy={busy} execute={()=>void command("start",{revision:project.revision})}/>}</div>}
+      {section==="workspace" && <div className="workspace">
+        <aside className="workspace-side panel"><h2>Channels</h2><label className="mobile-channel">Channel
+          <select value={channel} onChange={event=>setChannel(event.target.value)}><option value="all">All activity</option>
+            {Object.entries(channels).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
+          <div className="channel-list">{[["all","All activity"],...Object.entries(channels)].map(([value,label])=>
+            <button key={value} type="button" aria-pressed={channel===value} onClick={()=>setChannel(value)}><span>#</span>{label}</button>)}</div>
+          <div className="side-team"><h2>Team</h2>{project.team?.map(agent=><Link key={agent.id} href={`/agents/${agent.agent_id}`}>
+            <span className="mini-avatar">{agent.name[0]}</span><span>{agent.name}<small>{roles[agent.role]}</small></span></Link>)}</div>
+          <Button className="mobile-inspector" variant="outline" onClick={event=>show("Project details",
+            <Inspector project={project} file={(id,file,source)=>void openArtifact(id,file,source)}/>,event.currentTarget)}>Project details</Button>
+        </aside>
+        <section className="timeline panel"><div className="timeline-head"><h2>{channel==="all" ? "Project timeline" : channels[channel as keyof typeof channels]}</h2>
+          {unread ? <Button type="button" variant="outline" size="sm" onClick={()=>{
+            if (feed.current) feed.current.scrollTop=feed.current.scrollHeight;
+            following.current=true;setViewed(newest);
+          }}>{unread} new {unread===1?"update":"updates"}</Button> : <span className="mono">{filtered.length} updates</span>}</div>
+          <div className="timeline-feed" ref={feed} tabIndex={0} aria-label="Timeline updates" onScroll={event=>{
+            const element=event.currentTarget;
+            following.current=element.scrollHeight-element.scrollTop-element.clientHeight<32;
+            if (following.current) setViewed(newest);
+          }}>{filtered.map(event=>
+            <TimelineRow key={event.id} event={event} inspect={source=>show(eventNames[event.kind] ?? event.kind,<pre>{JSON.stringify(event.payload,null,2)}</pre>,source)}/>)}
+            {!filtered.length && <div className="empty-row"><Inbox size={17}/>No updates in this channel.</div>}
+          </div>
+          {project.status==="blocked" && <Retry project={project} events={events} busy={busy} execute={()=>void command("start",{revision:project.revision},"team?follow=1")}/>}
+          <MessageForm disabled={busy || !active.includes(project.status)} team={project.team ?? []} send={(body,recipient)=>command("messages",{body,recipient})}/>
+        </section>
+        <aside className="workspace-inspector panel"><Inspector project={project} file={(id,file,source)=>void openArtifact(id,file,source)}/>
+          {project.decisions?.map(decision=><Button key={decision.id} variant="ghost" onClick={event=>show(roles[decision.role],<CompareView decision={decision}/>,event.currentTarget)}>
+            Why this {roles[decision.role]?.toLowerCase()}?<ArrowUpRight data-icon="inline-end"/></Button>)}</aside>
+      </div>}
+      {section==="review" && <Review event={latestCheck} inspect={source=>show("Independent verification evidence",<pre>{JSON.stringify(latestCheck?.payload.evidence,null,2)}</pre>,source)}/>}
+      {section==="delivery" && <Delivery project={project} token={token} path={path} setError={setError}/>}
+    </>}
+    {drawer && <EvidenceSheet title={drawer.title} close={close}>{drawer.body}</EvidenceSheet>}
+  </main>;
+}
+
+function BriefForm({brief,categories,busy,onSubmit}:{brief:string;categories?:string;busy:boolean;onSubmit:(value:string)=>void}) {
+  return <section className="panel padded plan"><h2>Project brief</h2><p className="brief-quote">{brief}</p>
+    <form className="plan-form" onSubmit={event=>{event.preventDefault();onSubmit(String(new FormData(event.currentTarget).get("categories")));}}>
+      <Field><FieldLabel htmlFor="categories">Example categories</FieldLabel><Input id="categories" name="categories" defaultValue={categories ?? "Food, Transit, Other"} maxLength={120} required/></Field>
+      <dl className="facts"><div><dt>Currency</dt><dd>INR</dd></div><div><dt>Access</dt><dd>Single user</dd></div><div><dt>Persistence</dt><dd>Local SQLite</dd></div></dl>
+      <Button type="submit" disabled={busy}>Review plan<ArrowRight data-icon="inline-end"/></Button>
+    </form>
+  </section>;
+}
+
+function Retry({project,events,busy,execute}:{project:Project;events:LogEvent[];busy:boolean;execute:()=>void}) {
+  const reason = events.findLast(event=>event.kind==="project.blocked")?.payload.reason;
+  return <div className="retry"><p>{reason ?? "Independent verification found a problem. Review the recorded checks."}</p>
+    {project.revision < 3 && <Button variant="outline" disabled={busy} onClick={execute}>Retry recruitment</Button>}</div>;
+}
+
+function Team({project,onDecision}:{project:Project;onDecision:(value:Decision,source:HTMLElement)=>void}) {
+  const [effects,setEffects] = useState(false);
+  useEffect(()=>{
+    const sync=()=>setEffects(!document.hidden && localStorage.getItem("agenthive.effects")!=="off");
+    sync();
+    document.addEventListener("visibilitychange",sync);
+    return ()=>document.removeEventListener("visibilitychange",sync);
+  },[]);
+  return <section className="panel padded"><h2>Recruitment</h2><div className="team-roles">
+    {Object.entries(roles).map(([role,label])=>{
+      const agent = project.team?.findLast(row=>row.role===role);
+      const decision = project.decisions?.findLast(row=>row.role===role);
+      return <div className="team-role" key={role} data-accepted={effects && project.status==="recruiting" && agent?.status==="running" ? agent.id : undefined}>
+        <span className="agent-icon"><Users size={19}/></span><div>
+        <h3>{label}</h3><p>{agent?.name ?? (decision ? "No eligible agent" : "Waiting for discovery")}</p></div>
+        {agent && <Status value={agent.status}/>}
+        {decision && <Button variant="outline" size="sm" onClick={event=>onDecision(decision,event.currentTarget)}>Why this agent?</Button>}</div>;
+    })}
+  </div>
+  {project.decisions?.map(decision=><div className="shortlist" key={decision.id}>
+    <h3>{roles[decision.role]} shortlist</h3><Table><TableHeader><TableRow><TableHead>Agent</TableHead><TableHead>Score</TableHead><TableHead>Evidence</TableHead></TableRow></TableHeader>
+    <TableBody>{decision.candidates.map(candidate=><TableRow key={candidate.id}><TableCell>{candidate.name}</TableCell>
+      <TableCell>{candidate.score?.toFixed(1) ?? "—"}</TableCell><TableCell>{candidate.exclusions.join(", ") || candidate.matched.join(", ")}</TableCell></TableRow>)}</TableBody></Table>
+  </div>)}</section>;
+}
+
+function TimelineRow({event,inspect}:{event:LogEvent;inspect:(source:HTMLElement)=>void}) {
+  const title = eventNames[event.kind] ?? event.kind.replaceAll(".", " ");
+  return <article className="timeline-row">
+    <span className="event-icon" data-channel={event.channel}>{event.channel==="checks" ? <ListChecks size={16}/> :
+      event.channel==="builds" ? <FileCode2 size={16}/> : <Users size={16}/>}</span>
+    <div className="event-copy"><div className="event-heading"><strong>{event.payload.name ?? title}</strong>
+      <time className="mono">{new Date(event.created_at).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}</time></div>
+      <p>{event.payload.body ?? event.payload.file ?? event.payload.reason ?? (event.payload.name ? title : event.payload.role ? roles[event.payload.role] : "")}</p>
+      {Object.keys(event.payload).length>0 && event.kind!=="message.sent" &&
+        <button className="subtle-link" type="button" onClick={click=>inspect(click.currentTarget)}>Inspect evidence <ArrowUpRight size={12}/></button>}
+    </div>
+  </article>;
+}
+
+function Inspector({project,file}:{project:Project;file:(id:string,name:string,source:HTMLElement)=>void}) {
+  return <div className="inspector-content"><h2>Tasks</h2>
+    {Object.entries(roles).map(([role,label])=><div className="spread" key={role}><span>{label}</span>
+      <Status value={project.team?.findLast(agent=>agent.role===role)?.status ?? "waiting"}/></div>)}
+    <h2>Latest files</h2>
+    {project.artifacts?.length ? latestArtifacts(project).map(artifact=>
+      <button className="file-link" type="button" key={artifact.id} onClick={event=>file(artifact.id,artifact.file,event.currentTarget)}><FileCode2 size={15}/>{artifact.file}</button>) :
+      <p className="muted">Artifacts appear after submission.</p>}
+  </div>;
+}
+
+function latestArtifacts(project:Project) {
+  const files = new Map<string,NonNullable<Project["artifacts"]>[number]>();
+  for (const artifact of project.artifacts ?? []) {
+    if (artifact.revision >= (files.get(artifact.file)?.revision ?? 0)) files.set(artifact.file,artifact);
+  }
+  return Array.from(files.values());
+}
+
+function MessageForm({disabled,team,send}:{disabled:boolean;team:NonNullable<Project["team"]>;
+  send:(body:string,recipient:string|null)=>Promise<boolean>}) {
+  const [body,setBody] = useState("");
+  const [recipient,setRecipient] = useState("");
+  return <form className="message-form" onSubmit={async event=>{
+    event.preventDefault();if (body.trim() && await send(body.trim(),recipient || null)) setBody("");
+  }}><label className="sr-only" htmlFor="recipient">Recipient</label>
+    <select id="recipient" disabled={disabled} value={recipient} onChange={event=>setRecipient(event.target.value)}>
+      <option value="">Team</option>{team.filter(row=>["running","submitted"].includes(row.status)).map(agent=>
+        <option value={agent.id} key={agent.id}>{agent.name}</option>)}</select>
+    <label className="sr-only" htmlFor="message">Message</label><Input id="message" placeholder="Message the team…" value={body}
+      onChange={event=>setBody(event.target.value)} disabled={disabled} maxLength={500}/>
+    <Button type="submit" aria-label="Send message" disabled={disabled||!body.trim()} size="icon"><Send/></Button>
+  </form>;
+}
+
+function Review({event,inspect}:{event?:LogEvent;inspect:(source:HTMLElement)=>void}) {
+  const evidence = event?.payload.evidence;
+  return <section className="panel padded"><div className="spread"><h2>Independent verification</h2>
+    {evidence && <Status value={evidence.passed?"passed":"failed"}/>}</div>
+    {evidence ? <>
+      <ul className="check-list">{evidence.hidden.map(item=><li key={item.id}><Status value={item.passed?"passed":"failed"}/>{item.id.replaceAll("_"," ")}</li>)}</ul>
+      <p>QA mutation check · {evidence.mutant_detected ? "Detected incorrect totals" : "Detection failed"}</p>
+      <Button variant="outline" onClick={event=>inspect(event.currentTarget)}>View exact checks</Button>
+    </> : <p className="muted">Checks appear after the three contributions are assembled.</p>}
+  </section>;
+}
+
+function Delivery({project,token,path,setError}:{project:Project;token:string;path:string;setError:(error:string)=>void}) {
+  const [preview,setPreview] = useState(false);
+  const [downloading,setDownloading] = useState(false);
+  async function download() {
+    setDownloading(true);
+    try {
+      const file = await response(`${path}/export?format=bundle`,token);
+      const url = URL.createObjectURL(await file.blob());
+      const link = document.createElement("a");
+      link.href=url;link.download="project.bundle";link.click();
+      window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+    } catch (error) {setError((error as Error).message);}
+    finally {setDownloading(false);}
+  }
+  return <section className="panel padded delivery"><h2>Delivery</h2>
+    {project.status==="delivered" && project.accepted_commit ? <>
+      <p className="commit"><GitCommitHorizontal size={18}/><span className="mono break">{project.accepted_commit}</span></p>
+      <div className="toolbar"><Button onClick={()=>setPreview(value=>!value)}>{preview ? "Close preview":"Open preview"}</Button>
+        <Button variant="outline" onClick={()=>void download()} disabled={downloading}><Download data-icon="inline-start"/>Download Git bundle</Button></div>
+      {preview && <Preview path={path} token={token}/>}
+      <h3>Run locally</h3><pre>git clone project.bundle expense-tracker{"\n"}cd expense-tracker{"\n"}python -m pip install -r requirements.txt{"\n"}python app.py</pre>
+      <h3>Contributed files</h3><ul className="plain-list">{latestArtifacts(project).map(row=><li key={row.id}>{row.file}</li>)}</ul>
+    </> : <p className="muted">Preview and Git export become available after independent verification passes.</p>}
+  </section>;
+}
+
+function Preview({path,token}:{path:string;token:string}) {
+  const date = new Date().toLocaleDateString("en-CA");
+  const [month,setMonth] = useState(/^[0-9]{4}-/.test(date) ? date.slice(0,7) : new Date().toISOString().slice(0,7));
+  const [rows,setRows] = useState<{id:string;amount_paise:number;category:string;date:string}[]>([]);
+  const [totals,setTotals] = useState<Record<string,number>>({});
+  const [config,setConfig] = useState<{title:string;empty:string;loading:string;invalid:string}>();
+  const [error,setError] = useState("");
+  const [busy,setBusy] = useState(false);
+  const [revision,setRevision] = useState(0);
+  const [loading,setLoading] = useState(true);
+  const url = path + "/preview";
+  useEffect(()=>{
+    const controller = new AbortController();
+    api<typeof config>(url+"/config",token,{signal:controller.signal}).then(setConfig).catch(error=>{
+      if (!controller.signal.aborted) setError(error.message);
+    });
+    return ()=>controller.abort();
+  },[url,token]);
+  useEffect(()=>{
+    if (!month) return;
+    const controller = new AbortController();
+    setLoading(true);
+    const query = "?month=" + encodeURIComponent(month);
+    Promise.all([api<typeof rows>(url+"/expenses"+query,token,{signal:controller.signal}),
+      api<typeof totals>(url+"/totals"+query,token,{signal:controller.signal})])
+      .then(([rows,totals])=>{setRows(rows);setTotals(totals);})
+      .catch(error=>{if (!controller.signal.aborted) setError(error.message);})
+      .finally(()=>{if (!controller.signal.aborted) setLoading(false);});
+    return ()=>controller.abort();
+  },[month,revision,token,url]);
+  const money = (value:number)=>new Intl.NumberFormat("en-IN",{style:"currency",currency:"INR"}).format(value/100);
+  async function submit(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;const values = new FormData(form);
+    const raw = String(values.get("amount"));
+    if (!/^\d+(\.\d{1,2})?$/.test(raw)) {setError(config?.invalid ?? "Enter a valid amount");return;}
+    const [whole,fraction=""] = raw.split(".");
+    const amount = Number(whole)*100+Number(fraction.padEnd(2,"0"));
+    const selectedDate=String(values.get("date"));
+    setBusy(true);setError("");
+    try {
+      await api(url+"/expenses",token,post({amount_paise:amount,category:values.get("category"),date:selectedDate}));
+      setMonth(selectedDate.slice(0,7));setRevision(value=>value+1);form.reset();
+    } catch (error) {setError((error as Error).message);}
+    finally {setBusy(false);}
+  }
+  return <div className="panel padded preview"><h3>{config?.title ?? "Expense tracker"}</h3><ErrorNotice message={error}/>
+    <form className="preview-form" onSubmit={submit}>
+      <Field><FieldLabel htmlFor="amount">Amount (₹)</FieldLabel><Input name="amount" id="amount" inputMode="decimal" required/></Field>
+      <Field><FieldLabel htmlFor="category">Category</FieldLabel><Input name="category" id="category" required maxLength={30}/></Field>
+      <Field><FieldLabel htmlFor="date">Date</FieldLabel><Input type="date" name="date" id="date" defaultValue={month+"-01"} required/></Field>
+      <Button type="submit" disabled={busy}>Add expense</Button>
+    </form>
+    <Field className="month-input"><FieldLabel htmlFor="month">Month</FieldLabel><Input id="month" type="month" value={month} onChange={event=>setMonth(event.target.value)}/></Field>
+    <h3>Category totals</h3><dl className="facts">{Object.entries(totals).map(([name,total])=><div key={name}><dt>{name}</dt><dd>{money(total)}</dd></div>)}</dl>
+    <h3>Transactions</h3>
+    {loading ? <p role="status">{config?.loading ?? "Loading expenses…"}</p> : !rows.length ? <p>{config?.empty ?? "No expenses for this month."}</p> :
+      <ul className="transactions">{rows.map(row=><li key={row.id}><span>{row.date} · {row.category} · {money(row.amount_paise)}</span>
+        <Button variant="outline" size="sm" onClick={async()=>{
+          setError("");try {await api(url+`/expenses?expense_id=${row.id}`,token,{method:"DELETE"});setRevision(value=>value+1);}
+          catch (error) {setError((error as Error).message);}
+        }}>Delete</Button></li>)}</ul>}
+  </div>;
+}

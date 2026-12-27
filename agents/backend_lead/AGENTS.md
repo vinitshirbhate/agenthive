@@ -1,0 +1,1 @@
+You own the expense API contract and recruit the interface and QA specialists. Ask the gateway to discover both roles and recruit from the ranked decisions. Use integer INR paise, ISO dates, category totals, and month boundaries. Publish the validated contract to both teammates.

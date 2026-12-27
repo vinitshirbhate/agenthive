@@ -1,0 +1,199 @@
+import asyncio
+import subprocess
+import sys
+import unittest
+from uuid import uuid4
+
+import httpx
+from .config import DATA, LAB_MODE, LOCAL_AUTH
+from .db import Assignment, engine, transaction
+from .main import app
+from .policy import Candidate, REQUIRED, TOOLS, rank, reputation
+from .seed import seed
+from .services import worker_request
+
+
+class PolicyTests(unittest.TestCase):
+    def candidate(self, identity, proficiency, occupied=0):
+        role = "frontend"
+        return Candidate(identity, identity, identity, role, REQUIRED[role], dict.fromkeys(REQUIRED[role], proficiency),
+                         "fixture", TOOLS[role], True, True, 1, occupied, 70, 0, ["structured", "expense-v1"])
+
+    def test_ranking_and_capacity(self):
+        best, alternate = self.candidate("best", 96), self.candidate("alternate", 88)
+        first = rank("frontend", [alternate, best])
+        self.assertEqual(first["winner_id"], "best")
+        self.assertAlmostEqual(sum(first["weighted_differences"].values()), 2)
+        best.occupied = 1
+        second = rank("frontend", [alternate, best])
+        self.assertEqual(second["winner_id"], "alternate")
+        self.assertEqual(second["candidates"][1]["exclusions"], ["No capacity"])
+
+    def test_tie_and_reputation(self):
+        self.assertEqual(rank("frontend", [self.candidate("b", 80), self.candidate("a", 80)])["winner_id"], "a")
+        self.assertAlmostEqual(reputation([]), 70)
+        self.assertAlmostEqual(reputation([1]), 80)
+        self.assertAlmostEqual(reputation([1, 0]), 60)
+        self.assertEqual(reputation([], 100), 0)
+
+
+@unittest.skipUnless(LOCAL_AUTH and LAB_MODE, "Requires the isolated local lab")
+class WorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        seed()
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                        headers={"Authorization": "Bearer agenthive-local-test"})
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        engine.dispose()
+
+    async def post(self, path, body, key=None, expected=None):
+        response = await self.client.post("/api/v1" + path, json=body, headers={"Idempotency-Key": key or str(uuid4())})
+        if expected:
+            self.assertEqual(response.status_code, expected, response.text)
+        else:
+            self.assertTrue(response.is_success, response.text)
+        return response.json()
+
+    async def get(self, path):
+        response = await self.client.get("/api/v1" + path)
+        self.assertTrue(response.is_success, response.text)
+        return response.json()
+
+    async def start(self):
+        key = str(uuid4())
+        brief = {"brief": "Track expenses and show monthly category totals"}
+        project = await self.post("/projects", brief, key)
+        self.assertEqual(await self.post("/projects", brief, key), project)
+        self.assertEqual((await self.post("/projects", {"brief": "Other synthetic test"}, key, 409))["code"],
+                         "idempotency_collision")
+        path = f"/projects/{project['id']}"
+        plan = await self.post(path + "/plan", {})
+        await self.post(path + "/start", {"revision": plan["revision"]})
+        return project, path
+
+    async def await_terminal(self, path):
+        for _ in range(100):
+            project = await self.get(path)
+            if project["status"] in {"delivered", "blocked", "stopped"}:
+                return project
+            await asyncio.sleep(.06)
+        self.fail("Workflow did not reach a terminal state")
+
+    async def test_end_to_end(self):
+        project, path = await self.start()
+        row = await self.await_terminal(path)
+        events = await self.get(path + "/events")
+        self.assertEqual(row["status"], "delivered", [event for event in events if event["kind"]=="project.blocked"])
+        self.assertEqual(len({item["id"] for item in row["team"]}), 3)
+        self.assertEqual(len({item["assignment_id"] for item in row["artifacts"]}), 3)
+        self.assertTrue(all(len(item["candidates"]) > 1 for item in row["decisions"]))
+        self.assertEqual([x["seq"] for x in events], list(range(1, len(events) + 1)))
+        self.assertEqual(await self.get(path + "/events?after=4"), events[4:])
+        cross = await self.client.get("/api/v1" + path, headers={"Authorization": "Bearer agenthive-local-isolation-test"})
+        self.assertEqual(cross.status_code, 404)
+        with transaction() as db:
+            assignment = db.get(Assignment, row["team"][0]["id"])
+            actor = row["team"][0]["agent_id"]
+        payload = {"currency": "INR"}
+        envelope = worker_request(assignment.id, project["id"], actor, "unavailable", "artifacts", payload)
+        late = await self.client.post(f"/api/v1/assignments/{assignment.id}/artifacts",
+                                      json={"payload": payload, "envelope": envelope})
+        self.assertEqual(late.json()["code"], "lease_revoked")
+        target = DATA / "projects" / project["id"] / "project.bundle"
+        destination = target.parent / f"clone-{uuid4().hex}"
+        subprocess.run(["git", "clone", str(target), str(destination)], check=True, capture_output=True)
+        subprocess.run([sys.executable, str(destination / "test_cases.py")], check=True, capture_output=True)
+
+    async def test_labs(self):
+        for scenario in ("impersonation", "fake_reviews", "bad_work"):
+            with self.subTest(scenario=scenario):
+                report = await self.post("/lab/runs", {"scenario": scenario})
+                self.assertEqual(report["result"], "blocked", report)
+                self.assertEqual(await self.get("/lab/runs/" + report["run_id"]), report)
+
+    async def test_stop_revokes_signed_worker_write(self):
+        from unittest.mock import patch
+        from .runtime import WorkerSession
+        ready = asyncio.Event()
+        async def hold(_session):
+            ready.set()
+            await asyncio.Future()
+        with patch.object(WorkerSession, "accept", hold):
+            project, path = await self.start()
+            await asyncio.wait_for(ready.wait(), 5)
+            row = await self.get(path)
+            assignment_id = row["team"][0]["id"]
+            await self.post(path + "/stop", {})
+        final = await self.await_terminal(path)
+        self.assertEqual(final["status"], "stopped")
+        payload = {"accept": True}
+        envelope = worker_request(assignment_id, project["id"], row["team"][0]["agent_id"], "revoked",
+                                  "respond", payload)
+        late = await self.client.post(f"/api/v1/assignments/{assignment_id}/respond",
+                                      json={"payload": payload, "envelope": envelope})
+        self.assertEqual(late.json()["code"], "lease_revoked")
+
+    async def test_pause_and_declined_invitation(self):
+        from unittest.mock import patch
+        from .runtime import WorkerSession
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        decisions = 0
+
+        async def decline_first(session):
+            nonlocal decisions
+            decisions += 1
+            if decisions == 1:
+                ready.set()
+                await release.wait()
+                return False
+            return True
+
+        with patch.object(WorkerSession, "accept", decline_first):
+            _, path = await self.start()
+            await asyncio.wait_for(ready.wait(), 5)
+            await self.post(path + "/pause", {})
+            release.set()
+            for _ in range(30):
+                if (await self.get(path))["status"] == "paused":
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual((await self.get(path))["status"], "paused")
+            await self.post(path + "/resume", {})
+            project = await self.await_terminal(path)
+        self.assertEqual(project["status"], "delivered")
+        lead_rounds = [decision for decision in project["decisions"] if decision["role"] == "backend_lead"]
+        self.assertEqual(len(lead_rounds), 2)
+        self.assertNotEqual(lead_rounds[0]["winner_id"], lead_rounds[1]["winner_id"])
+        self.assertEqual(project["team"][0]["status"], "declined")
+
+    async def test_qa_replacement_preserves_verified_artifacts(self):
+        from unittest.mock import patch
+        from .runtime import WorkerSession
+        produce = WorkerSession.contribute
+
+        async def faulty_qa(session, contract=None, checksum=None, repair=False):
+            contribution = await produce(session, contract, checksum, repair)
+            if session.role == "qa" and not repair:
+                step = next(step for step in contribution["cases"][0]["steps"] if step["operation"] == "totals")
+                step["totals"]["Food"] += 1
+            return contribution
+
+        with patch.object(WorkerSession, "contribute", faulty_qa):
+            _, path = await self.start()
+            first = await self.await_terminal(path)
+            self.assertEqual(first["status"], "blocked")
+            await self.post(path + "/start", {"revision": first["revision"]})
+            second = await self.await_terminal(path)
+        self.assertEqual(second["status"], "delivered")
+        self.assertTrue({row["id"] for row in first["artifacts"]}.issubset(row["id"] for row in second["artifacts"]))
+        self.assertEqual(len(second["artifacts"]), 4)
+        attempts = [entry for entry in second["team"] if entry["role"] == "qa"]
+        self.assertEqual([attempt["status"] for attempt in attempts], ["failed", "completed"])
+        self.assertNotEqual(attempts[0]["agent_id"], attempts[1]["agent_id"])
+
+
+if __name__ == "__main__":
+    unittest.main()

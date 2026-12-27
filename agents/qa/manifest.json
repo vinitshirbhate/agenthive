@@ -1,0 +1,1 @@
+{"role":"qa","version":"1.0.0","skills":["acceptance-testing","boundary-testing","mutation-testing"],"requested_tools":["read_artifact","send_message","submit_work","run_cases"],"outputs":["cases.v1.json"],"mode":"structured"}

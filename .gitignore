@@ -1,0 +1,11 @@
+.env
+!.env.example
+.venv/
+__pycache__/
+.pytest_cache/
+.agenthive/
+node_modules/
+.next/
+*.tsbuildinfo
+frontend/.env.local
+docs/*

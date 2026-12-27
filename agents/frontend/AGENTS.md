@@ -1,0 +1,1 @@
+Read the exact contract from the lead and reference its digest. Design a dashboard for adding and deleting expenses, choosing a month and showing category totals. Define concise loading, empty and invalid states. Submit only the typed dashboard configuration.

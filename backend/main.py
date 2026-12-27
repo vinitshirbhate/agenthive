@@ -1,0 +1,446 @@
+import asyncio
+import re
+from contextlib import asynccontextmanager
+from datetime import timezone
+from typing import Annotated, Literal
+from uuid import UUID, uuid5, NAMESPACE_URL
+
+import httpx
+from fastapi import APIRouter, Depends, FastAPI, Header, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.testclient import TestClient
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import select
+from starlette.exceptions import HTTPException
+
+from .config import DATA, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, MODEL_PROVIDER, SUPABASE_KEY, SUPABASE_URL
+from .db import Agent, Artifact, Assignment, Decision, Event, Incident, Project, Task, Version, transaction, uid
+from .lab import assert_exportable, run_lab
+from .runtime import adapter
+from .seed import LOCAL_OWNER
+from .services import ACTIVE, OPEN, artifact_data, emit, fail, idempotent, owned, profile, worker_action
+from .starter.app import create_app
+from .verification import encoded
+
+@asynccontextmanager
+async def lifecycle(_app):
+    # The structured runtime has one scheduler process. Open leases cannot
+    # survive a process restart because per-assignment credentials are in memory.
+    with transaction(write=True) as db:
+        for project in db.scalars(select(Project).where(Project.lab.is_(False),
+                                  Project.status.in_(OPEN + ("paused", "pausing", "stopping"))).with_for_update()):
+            project.status = "stop_unconfirmed" if project.status == "stopping" else "blocked"
+            for assignment in db.scalars(select(Assignment).where(Assignment.project_id == project.id,
+                                         Assignment.status.in_(ACTIVE))):
+                assignment.status = "cancelled"
+                assignment.expires_at = 0
+            emit(db, project, "project.blocked", "team", {"reason": "The scheduler restarted and revoked the old leases"})
+    yield
+    for project_id in tuple(adapter.runs):
+        await adapter.cancel(project_id)
+
+
+app = FastAPI(title="AgentHive", version="1.0.0", lifespan=lifecycle)
+app.add_middleware(CORSMiddleware, allow_origins=[FRONTEND_ORIGIN], allow_methods=["GET", "POST", "DELETE"],
+                   allow_headers=["Authorization", "Content-Type", "Idempotency-Key"])
+api = APIRouter(prefix="/api/v1")
+
+
+@app.exception_handler(HTTPException)
+async def api_error(request, error):
+    detail = error.detail if isinstance(error.detail, dict) else {"code": "http_error", "message": str(error.detail)}
+    return JSONResponse({**detail, "request_id": uid()}, status_code=error.status_code, headers=error.headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, error):
+    return JSONResponse(dict(code="invalid_input", message="Check the submitted fields", request_id=uid()), status_code=422)
+
+
+async def authenticate(authorization: Annotated[str | None, Header()] = None):
+    if not authorization or not authorization.startswith("Bearer "):
+        fail(401, "sign_in_required", "Sign in to open the workspace")
+    token = authorization.removeprefix("Bearer ")
+    if LOCAL_AUTH and token in {"agenthive-local-test", "agenthive-local-isolation-test"}:
+        return LOCAL_OWNER if token == "agenthive-local-test" else str(uuid5(NAMESPACE_URL, token))
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        fail(401, "auth_unavailable", "Supabase test sign-in is unavailable")
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+            response = await client.get(SUPABASE_URL + "/auth/v1/user",
+                                        headers={"Authorization": authorization, "apikey": SUPABASE_KEY})
+        if not response.is_success:
+            fail(401, "invalid_session", "The test session expired or is invalid")
+        return str(UUID(response.json()["id"]))
+    except (httpx.HTTPError, KeyError, ValueError):
+        fail(503, "auth_unavailable", "The test authentication service is unavailable")
+
+
+Owner = Annotated[str, Depends(authenticate)]
+Key = Annotated[str | None, Header(alias="Idempotency-Key", max_length=100)]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Brief(Input):
+    brief: str = Field(min_length=8, max_length=800)
+
+
+class Plan(Input):
+    categories: str = Field(default="Food, Transit, Other", min_length=1, max_length=120)
+
+
+class Start(Input):
+    revision: int = Field(ge=1)
+
+
+class Message(Input):
+    body: str = Field(min_length=1, max_length=500)
+    recipient: UUID | None = None
+
+
+class LabInput(Input):
+    scenario: Literal["impersonation", "fake_reviews", "bad_work"]
+
+
+class WorkerEnvelope(Input):
+    signer: UUID
+    claimed: UUID
+    timestamp: int
+    nonce: str = Field(pattern=r"^[0-9a-f-]{36}$")
+    signature: str = Field(pattern=r"^[0-9a-f]{128}$")
+    lease: str = Field(max_length=64)
+
+
+class WorkerSubmission(Input):
+    payload: dict
+    envelope: WorkerEnvelope
+
+
+def project_output(row):
+    return dict(id=row.id, brief=row.brief, spec=row.spec, status=row.status, revision=row.revision, mode=row.mode,
+                accepted_commit=row.accepted_commit, created_at=row.created_at.replace(tzinfo=timezone.utc).isoformat(),
+                last_sequence=row.next_seq)
+
+
+def event_output(row):
+    return dict(id=row.id, seq=row.seq, source_id=row.source_id, kind=row.kind, channel=row.channel,
+                assignment_id=row.assignment_id, payload=row.payload,
+                created_at=row.created_at.replace(tzinfo=timezone.utc).isoformat())
+
+
+@api.get("/config")
+def runtime_config():
+    return dict(local_test_auth=LOCAL_AUTH, mode="replay" if MODEL_PROVIDER == "replay" else "live", lab_mode=LAB_MODE)
+
+
+@api.get("/agents")
+def agents(owner: Owner):
+    with transaction() as db:
+        rows = db.execute(select(Agent, Version).join(Version, Version.agent_id == Agent.id)
+                          .where(Version.active.is_(True)).order_by(Agent.display_name)).all()
+        return [profile(db, agent, version) for agent, version in rows if not version.manifest["lab"]]
+
+
+@api.get("/agents/{agent_id}")
+def agent_detail(agent_id: UUID, owner: Owner):
+    with transaction() as db:
+        agent = db.get(Agent, str(agent_id))
+        version = db.scalar(select(Version).where(Version.agent_id == str(agent_id), Version.active.is_(True)))
+        if not agent or not version or version.manifest["lab"]:
+            fail(404, "agent_missing", "Agent profile not found")
+        return profile(db, agent, version)
+
+
+@api.get("/projects")
+def projects(owner: Owner):
+    with transaction() as db:
+        return [project_output(row) for row in db.scalars(select(Project).where(
+            Project.owner_id == owner, Project.lab.is_(False)).order_by(Project.created_at.desc()).limit(50))]
+
+
+@api.post("/projects", status_code=201)
+def create(body: Brief, owner: Owner, key: Key = None):
+    with transaction(write=True) as db:
+        def create_once():
+            brief = body.brief.strip()
+            if len(brief) < 8:
+                fail(422, "brief_invalid", "Describe what you would like to build")
+            project = Project(id=uid(), owner_id=owner, brief=brief, spec={},
+                              mode="replay" if MODEL_PROVIDER == "replay" else "live")
+            db.add(project)
+            db.flush()
+            emit(db, project, "project.created", "team", {})
+            return project_output(project)
+        return idempotent(db, owner, "create", key, body.model_dump(), create_once)
+
+
+@api.get("/projects/{project_id}")
+def retrieve(project_id: UUID, owner: Owner):
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        decisions = db.scalars(select(Decision).where(Decision.project_id == project.id).order_by(Decision.created_at))
+        assignments = db.execute(
+            select(Assignment, Task, Agent).join(Task, Assignment.task_id == Task.id)
+            .join(Version, Assignment.version_id == Version.id).join(Agent, Version.agent_id == Agent.id)
+            .where(Assignment.project_id == project.id).order_by(Assignment.created_at)).all()
+        artifacts = db.scalars(select(Artifact).where(Artifact.project_id == project.id)).all()
+        return {**project_output(project), "decisions": [{"id": row.id, **row.snapshot} for row in decisions],
+                "team": [dict(id=row.id, role=task.role, name=agent.display_name, agent_id=agent.id, status=row.status)
+                         for row, task, agent in assignments],
+                "artifacts": [dict(id=row.id, file=row.kind, digest=row.digest, revision=row.revision,
+                                   assignment_id=row.assignment_id) for row in artifacts]}
+
+
+@api.post("/projects/{project_id}/plan")
+def plan(project_id: UUID, body: Plan, owner: Owner, key: Key = None):
+    with transaction(write=True) as db:
+        def calculate():
+            project = owned(db, str(project_id), owner, lock=True)
+            if project.status not in ("draft", "planning"):
+                fail(409, "plan_frozen", "This project plan is frozen")
+            categories = [category.strip() for category in body.categories.split(",")]
+            if len(categories) > 8 or not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9 &-]{0,29}", cat) for cat in categories):
+                fail(422, "categories_invalid", "Enter up to eight category names separated by commas")
+            words = set(re.findall(r"[a-z]+", project.brief.lower()))
+            supported = bool(words & {"expense", "expenses", "spending", "transaction", "transactions", "budget", "money"})
+            project.spec = dict(supported=supported, currency="INR", users="Single user", storage="Local SQLite",
+                                categories=categories, goal="Track expenses and show monthly category totals" if supported else project.brief,
+                                acceptance=["Create, list and delete expenses", "Reject malformed or nonpositive amounts",
+                                            "Show category totals for the selected calendar month", "Persist after reload"] if supported else
+                                ["Identify the main user and their first action", "Choose one usable output and define an example",
+                                 "Write the expected result and one failure case"])
+            project.status = "planning"
+            project.revision += 1
+            emit(db, project, "plan.prepared", "team", {"revision": project.revision, "supported": supported})
+            return project_output(project)
+        return idempotent(db, owner, f"plan:{project_id}", key, body.model_dump(), calculate)
+
+
+@api.post("/projects/{project_id}/start", status_code=202)
+async def start(project_id: UUID, body: Start, owner: Owner, key: Key = None):
+    dispatch = False
+    with transaction(write=True) as db:
+        def schedule():
+            nonlocal dispatch
+            project = owned(db, str(project_id), owner, lock=True)
+            if project.status not in ("planning", "blocked") or project.revision != body.revision:
+                fail(409, "stale_plan", "Refresh the project before starting")
+            if not project.spec.get("supported") or project.lab:
+                fail(422, "unsupported_brief", "Execution supports synthetic expense trackers")
+            if project.mode != ("replay" if MODEL_PROVIDER == "replay" else "live"):
+                fail(409, "runtime_changed", "The configured test runtime changed. Create a fresh project.")
+            if project.status == "blocked":
+                if project.revision >= 3:
+                    fail(409, "retry_limit", "This project reached its retry limit")
+                project.revision += 1
+            project.status = "recruiting"
+            operation = emit(db, project, "recruitment.started", "team", {"revision": project.revision})
+            dispatch = True
+            return dict(operation_id=operation.id, status=project.status)
+        result = idempotent(db, owner, f"start:{project_id}", key, body.model_dump(), schedule)
+        spec = owned(db, str(project_id), owner).spec
+    if dispatch:
+        adapter.start(str(project_id), spec)
+    return result
+
+
+@api.get("/projects/{project_id}/events")
+def events(project_id: UUID, owner: Owner, after: int = 0):
+    if after < 0:
+        fail(422, "sequence_invalid", "Use a nonnegative sequence")
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        return [event_output(row) for row in adapter.events(db, project.id, after)]
+
+
+@api.get("/decisions/{decision_id}")
+def decision(decision_id: UUID, owner: Owner):
+    with transaction() as db:
+        row = db.get(Decision, str(decision_id))
+        if not row:
+            fail(404, "decision_missing", "Decision not found")
+        owned(db, row.project_id, owner)
+        return {"id": row.id, **row.snapshot}
+
+
+@api.get("/projects/{project_id}/artifacts/{artifact_id}")
+def artifact(project_id: UUID, artifact_id: UUID, owner: Owner):
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        row = db.get(Artifact, str(artifact_id))
+        if not row or row.project_id != project.id:
+            fail(404, "artifact_missing", "Artifact not found")
+        return {"file": row.kind, "digest": row.digest, "data": artifact_data(row)}
+
+
+@api.post("/projects/{project_id}/messages")
+async def message(project_id: UUID, body: Message, owner: Owner, key: Key = None):
+    target = str(body.recipient) if body.recipient else None
+    delivery = None
+    with transaction(write=True) as db:
+        def send():
+            nonlocal delivery
+            project = owned(db, str(project_id), owner, lock=True)
+            if project.status not in OPEN + ("paused", "pausing"):
+                fail(409, "messages_closed", "This project is no longer accepting messages")
+            if target:
+                assignee = db.get(Assignment, target)
+                if not assignee or assignee.project_id != project.id or assignee.status not in ACTIVE:
+                    fail(403, "recipient_scope", "Recipient is outside this project")
+            payload = dict(name="Test operator", body=body.body, recipient=target)
+            row = emit(db, project, "message.sent", "team", payload)
+            delivery = {"id": row.id, **payload}
+            return event_output(row)
+        result = idempotent(db, owner, f"message:{project_id}", key, body.model_dump(mode="json"), send)
+    if target and delivery:
+        adapter.deliver(target, delivery)
+    return result
+
+
+@api.post("/projects/{project_id}/{control}", status_code=202)
+async def control_project(project_id: UUID, control: Literal["pause", "resume", "stop"], owner: Owner, key: Key = None):
+    transition = None
+    with transaction(write=True) as db:
+        def update():
+            nonlocal transition
+            project = owned(db, str(project_id), owner, lock=True)
+            assignments = db.scalars(select(Assignment).where(Assignment.project_id == project.id,
+                                                             Assignment.status.in_(ACTIVE))).all()
+            if control == "stop" and project.status in ("planning", "blocked", "pausing", "paused", "stop_unconfirmed") + OPEN:
+                project.status = "stopping"
+                for row in assignments:
+                    row.status = "cancelled"
+                    row.expires_at = 0
+            elif control == "pause" and project.status in OPEN:
+                project.status = "pausing"
+            elif control == "resume" and project.status == "paused":
+                import time
+                for row in assignments:
+                    version = db.get(Version, row.version_id)
+                    agent = db.get(Agent, version.agent_id)
+                    if (not agent.active or not agent.verified or not version.active or row.expires_at <= int(time.time())):
+                        fail(409, "resume_ineligible", "A paused assignment became ineligible. Stop the project.")
+                phase = db.scalar(select(Event.kind).where(Event.project_id == project.id,
+                                  Event.kind.in_(("recruitment.started", "project.running", "verification.started")))
+                                  .order_by(Event.seq.desc()).limit(1))
+                project.status = {"recruitment.started": "recruiting", "project.running": "running",
+                                  "verification.started": "verifying"}.get(phase, "recruiting")
+            else:
+                fail(409, "transition_invalid", "The project cannot perform this action in its current state")
+            transition = project.status
+            operation = emit(db, project, f"project.{transition}", "team", {"control": control})
+            return dict(operation_id=operation.id, status=project.status)
+        result = idempotent(db, owner, f"{control}:{project_id}", key, {}, update)
+    if transition == "stopping":
+        confirmed = await adapter.cancel(str(project_id))
+        with transaction(write=True) as db:
+            project = owned(db, str(project_id), owner, lock=True)
+            if project.status == "stopping":
+                project.status = "stopped" if confirmed else "stop_unconfirmed"
+                emit(db, project, f"project.{project.status}", "team", {"leases_revoked": True})
+    return result
+
+
+@api.post("/assignments/{assignment_id}/{action}")
+def worker_ingress(assignment_id: UUID, action: Literal["respond", "artifacts"], body: WorkerSubmission):
+    if len(encoded(body.payload)) > 24_000:
+        fail(413, "submission_too_large", "The structured contribution is too large")
+    with transaction(write=True) as db:
+        assignment = db.get(Assignment, str(assignment_id))
+        if not assignment:
+            fail(401, "unknown_worker", "Worker assignment is unavailable")
+        project = db.scalar(select(Project).where(Project.id == assignment.project_id).with_for_update())
+        if action == "respond" and (set(body.payload) != {"accept"} or type(body.payload["accept"]) is not bool):
+            fail(422, "response_invalid", "The invitation response must contain an accept boolean")
+        try:
+            result = worker_action(db, project, assignment, action, body.payload, body.envelope.model_dump(mode="json"))
+        except (ValidationError, KeyError):
+            fail(422, "artifact_invalid", "The contribution does not match its role schema")
+        return {"id": result.id if result else assignment.id, "status": assignment.status}
+
+
+@api.post("/lab/runs", status_code=201)
+def lab(body: LabInput, owner: Owner, key: Key = None):
+    with transaction(write=True) as db:
+        return idempotent(db, owner, f"lab:{body.scenario}", key, body.model_dump(),
+                          lambda: run_lab(db, owner, body.scenario))
+
+
+@api.get("/lab/runs")
+def lab_runs(owner: Owner):
+    if not LAB_MODE:
+        fail(403, "lab_disabled", "The isolated security lab is disabled")
+    with transaction() as db:
+        return [row.evidence for row in db.scalars(select(Incident).join(Project, Incident.project_id == Project.id)
+                .where(Project.owner_id == owner).order_by(Incident.created_at.desc()).limit(30))]
+
+
+@api.get("/lab/runs/{run_id}")
+def lab_run(run_id: UUID, owner: Owner):
+    if not LAB_MODE:
+        fail(403, "lab_disabled", "The isolated security lab is disabled")
+    with transaction() as db:
+        project = owned(db, str(run_id), owner)
+        incident = db.scalar(select(Incident).where(Incident.project_id == project.id))
+        if not incident:
+            fail(404, "incident_missing", "Run not found")
+        return incident.evidence
+
+
+@api.get("/projects/{project_id}/export")
+def export(project_id: UUID, owner: Owner, format: Literal["bundle"] = "bundle"):
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        assert_exportable(project)
+        path = DATA / "projects" / project.id / "project.bundle"
+        if not path.is_file():
+            fail(409, "bundle_unavailable", "The accepted bundle is unavailable")
+        return FileResponse(path, filename="project.bundle", media_type="application/octet-stream")
+
+
+@api.api_route("/projects/{project_id}/preview/{resource}", methods=["GET", "POST", "DELETE"])
+async def preview(project_id: UUID, resource: Literal["expenses", "totals", "config"], request: Request, owner: Owner,
+                  month: str | None = None, expense_id: UUID | None = None, key: Key = None):
+    body = None
+    if request.method == "POST":
+        try:
+            body = await request.json()
+        except ValueError:
+            fail(422, "invalid_input", "Send a valid expense entry")
+
+    def preview_request():
+        with transaction(write=request.method != "GET") as db:
+            project = owned(db, str(project_id), owner, lock=request.method != "GET")
+            assert_exportable(project)
+            root = DATA / "projects" / project.id
+
+            def perform():
+                client = TestClient(create_app(root / "preview", root / "config"))
+                path = "/" + resource
+                if request.method == "DELETE" and resource == "expenses" and expense_id:
+                    response = client.delete(path + "/" + str(expense_id))
+                elif request.method == "POST" and resource == "expenses":
+                    response = client.post(path, json=body)
+                elif request.method == "GET":
+                    response = client.get(path, params={"month": month} if month else None)
+                else:
+                    fail(405, "preview_method", "This preview action is unavailable")
+                if response.status_code >= 400:
+                    fail(response.status_code, "expense_invalid", "Check the expense amount, category and date")
+                return dict(status=response.status_code, data=response.json() if response.content else None)
+
+            if request.method == "GET":
+                return perform()
+            return idempotent(db, owner, f"preview:{project_id}:{request.method}", key,
+                              dict(body=body, expense_id=str(expense_id)), perform)
+
+    result = await asyncio.to_thread(preview_request)
+    return Response(status_code=204) if result["status"] == 204 else JSONResponse(result["data"], status_code=result["status"])
+
+
+app.include_router(api)

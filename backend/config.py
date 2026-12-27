@@ -1,0 +1,32 @@
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
+DATA = Path(os.getenv("AGENTHIVE_DATA", str(ROOT / ".agenthive")))
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{(DATA / 'local.db').as_posix()}")
+if DATABASE_URL.startswith(("postgres://", "postgresql://")):
+    DATABASE_URL = "postgresql+psycopg://" + DATABASE_URL.split("://", 1)[1]
+LAB_MODE = os.getenv("LAB_MODE", "false").lower() == "true"
+LOCAL_AUTH = os.getenv("LOCAL_TEST_AUTH", "false").lower() == "true"
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
+MODEL_PROVIDER = os.getenv("MODEL_PROVIDER", "replay")
+MODEL_BASE_URL = os.getenv("MODEL_BASE_URL", "")
+MODEL_API_KEY = os.getenv("MODEL_API_KEY", "")
+MODEL_NAME = os.getenv("MODEL_NAME", "")
+MODEL_TIMEOUT = float(os.getenv("MODEL_TIMEOUT_SECONDS", "120"))
+FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
+
+if os.getenv("ENABLE_UPSTASH", "false").lower() == "true":
+    raise RuntimeError("Upstash execution is unavailable")
+if os.getenv("EXECUTION_PROVIDER", "structured") != "structured":
+    raise RuntimeError("Only the structured adapter is enabled")
+if MODEL_PROVIDER not in {"replay", "ollama", "openai-compatible"}:
+    raise RuntimeError("Unknown model provider")
+if MODEL_PROVIDER != "replay" and not (MODEL_BASE_URL and MODEL_NAME):
+    raise RuntimeError("Configure MODEL_BASE_URL and MODEL_NAME for live execution")
+if LOCAL_AUTH and (not LAB_MODE or not DATABASE_URL.startswith("sqlite")):
+    raise RuntimeError("Local test authentication requires a local SQLite lab")
