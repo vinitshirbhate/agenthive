@@ -244,6 +244,11 @@ class StructuredAdapter:
 
     async def contribution(self, project_id, worker, contract=None, repair=False):
         await self.checkpoint(project_id)
+        with transaction(write=True) as db:
+            project = self.checkpoint_write(db, project_id)
+            emit(db, project, "task.started", "builds", {
+                "revision": project.revision, "input_artifact_id": contract.id if contract else None,
+            }, worker.id)
         while not worker.inbox.empty():
             message = worker.inbox.get_nowait()
             worker.session.messages.append({"role": "user", "content": json.dumps({"peer_message": message})})
@@ -260,7 +265,9 @@ class StructuredAdapter:
             with transaction(write=True) as db:
                 project = self.checkpoint_write(db, project_id)
                 project.status = "verifying"
-                emit(db, project, "verification.started", "checks", {"revision": project.revision})
+                emit(db, project, "verification.started", "checks", {
+                    "revision": project.revision, "inputs": {role: item.id for role, item in artifacts.items()},
+                })
             config = assemble(directory, {role: row.private_path for role, row in artifacts.items()})
             evidence = await asyncio.to_thread(verify, config)
             revision_digest = digest({role: artifact.digest for role, artifact in artifacts.items()})

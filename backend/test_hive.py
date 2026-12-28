@@ -88,6 +88,13 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"], "delivered", [event for event in events if event["kind"]=="project.blocked"])
         self.assertEqual(len({item["id"] for item in row["team"]}), 3)
         self.assertEqual(len({item["assignment_id"] for item in row["artifacts"]}), 3)
+        self.assertTrue(row["workflow_recorded"])
+        self.assertEqual(row["workflow"][-1]["depends_on"], ["backend_lead", "frontend", "qa"])
+        contract = next(a for a in row["artifacts"] if a["file"] == "expense-contract.v1.json")
+        starts = [e for e in events if e["kind"] == "task.started"]
+        self.assertEqual({e["assignment_id"] for e in starts}, {a["id"] for a in row["team"]})
+        self.assertEqual([e["payload"]["input_artifact_id"] for e in starts if
+                          e["assignment_id"] != contract["assignment_id"]], [contract["id"]] * 2)
         self.assertTrue(all(len(item["candidates"]) > 1 for item in row["decisions"]))
         self.assertEqual([x["seq"] for x in events], list(range(1, len(events) + 1)))
         self.assertEqual(await self.get(path + "/events?after=4"), events[4:])

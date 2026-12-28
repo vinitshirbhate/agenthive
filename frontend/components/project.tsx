@@ -13,6 +13,8 @@ import { active, api, Decision, LogEvent, post, Project, response, roles, status
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ErrorNotice, EvidenceSheet, Status } from "./feedback";
 
+import { EventEvidence, eventSummary, Facts, Technical, Workflow } from "./swarm";
+
 const channels = {team:"Team",builds:"Builds",checks:"Checks"};
 const eventNames:Record<string,string> = {
   "project.created":"Draft created", "plan.prepared":"Plan prepared", "recruitment.started":"Recruitment started",
@@ -21,7 +23,7 @@ const eventNames:Record<string,string> = {
   "verification.started":"Independent verification started", "check.passed":"Independent verification passed",
   "check.failed":"Independent verification found a failure", "trust.updated":"Reputation updated",
   "project.delivered":"Verified revision delivered", "project.blocked":"Project needs attention", "project.stopped":"Project stopped",
-  "repair.started":"Replacement started with retained artifacts",
+  "task.started":"Task started", "repair.started":"Replacement started with retained artifacts",
   "project.paused":"Project paused", "message.sent":"Message"
 };
 const feature:Record<string,string> = {relevance:"Relevance",proficiency:"Proficiency",reputation:"Reputation",
@@ -43,9 +45,9 @@ function CompareView({decision}:{decision:Decision}) {
         <Badge variant="outline">{candidate.score?.toFixed(2) ?? "Ineligible"}</Badge></div>
       {candidate.exclusions.length ? <ul className="plain-list">{candidate.exclusions.map(value=><li key={value}>{value}</li>)}</ul> :
         <><p>{candidate.matched.join(" · ")}</p><p>{candidate.outcome_count} scored outcomes</p>
-          <dl className="facts">{Object.entries(candidate.parts ?? {}).map(([key,value])=>
-            <div key={key}><dt>{feature[key]}</dt><dd>{value.toFixed(2)}</dd></div>)}</dl></>}
-      <p className="mono break">{candidate.evidence_id}</p>
+          <details><summary>Score breakdown</summary><dl className="facts">{Object.entries(candidate.parts ?? {}).map(([key,value])=>
+            <div key={key}><dt>{feature[key]}</dt><dd>{value.toFixed(2)}</dd></div>)}</dl></details></>}
+      <Technical value={{evidence_id:candidate.evidence_id}}/>
     </section>)}
   </div>;
 }
@@ -55,6 +57,7 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
   const path = `/projects/${id}`;
   const [project,setProject] = useState<Project>();
   const [events,setEvents] = useState<LogEvent[]>([]);
+  const [pane,setPane] = useState("plan");
   const [channel,setChannel] = useState("all");
   const [error,setError] = useState("");
   const [offline,setOffline] = useState(false);
@@ -72,12 +75,14 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
     try {
       const upcoming = await api<Project>(path,token);
       const collected:LogEvent[] = [];
-      while (lastSeq.current < upcoming.last_sequence || lastSeq.current === 0) {
-        const batch = await api<LogEvent[]>(`${path}/events?after=${lastSeq.current}`,token);
+      let cursor=lastSeq.current;
+      while (cursor < upcoming.last_sequence || cursor === 0) {
+        const batch = await api<LogEvent[]>(`${path}/events?after=${cursor}`,token);
         if (!batch.length) break;
         collected.push(...batch);
-        lastSeq.current = batch[batch.length-1].seq;
+        cursor = batch[batch.length-1].seq;
       }
+      lastSeq.current=cursor;
       setProject(upcoming);
       if (collected.length) setEvents(old=>[...old,...collected]);
       setOffline(false);
@@ -100,7 +105,7 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
     }
   },[path,project?.status,router,section]);
   function show(title:string,body:ReactNode,source?:HTMLElement) {
-    opener.current = source ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    if (!drawer) opener.current = source ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setDrawer({title,body});
   }
   function close() {
@@ -121,19 +126,33 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
   async function openArtifact(id:string,file:string,source:HTMLElement) {
     try {
       const artifact = await api<{data:unknown;digest:string}>(`${path}/artifacts/${id}`,token);
-      show(file,<><p className="mono break">{artifact.digest}</p><pre>{JSON.stringify(artifact.data,null,2)}</pre></>,source);
+      const record=project?.artifacts?.find(a=>a.id===id);
+      const author=project?.team?.find(a=>a.id===record?.assignment_id);
+      const fields=typeof artifact.data==="object" && artifact.data!==null ? Object.fromEntries(Object.entries(artifact.data).filter(([key])=>!key.includes("digest"))) : artifact.data;
+      show(file,<div className="evidence-stack"><p className="detail-lead">{author?.name ?? "Contributor"} submitted this file{record && ` for revision ${record.revision}`}.</p><section><h3>File contents</h3><Facts value={fields}/></section><Technical value={artifact}/></div>,source);
     } catch (error) {setError((error as Error).message);}
   }
-  const latestCheck = events.findLast(event=>event.kind==="check.passed" || event.kind==="check.failed");
+  function compare(decision:Decision,source:HTMLElement) {
+    const requester=project?.team?.find(a=>a.agent_id===decision.requester_id)?.name ?? "Orchestrator";
+    show(`Why this ${roles[decision.role]?.toLowerCase()}?`,<><p className="detail-lead">{requester} requested this comparison.</p><CompareView decision={decision}/></>,source);
+  }
+  function inspect(event:LogEvent,source:HTMLElement) {
+    if (!project) return;
+    const decision=project.decisions?.find(d=>d.id===event.payload.decision_id);
+    if (decision) return compare(decision,source);
+    show(eventNames[event.kind] ?? event.kind,<EventEvidence event={event} project={project} file={openArtifact}/>,source);
+  }
+  const runStart = events.findLast(event=>event.kind==="recruitment.started")?.seq ?? 0;
+  const latestCheck = events.findLast(event=>event.seq>runStart && (event.kind==="check.passed" || event.kind==="check.failed"));
   const filtered = events.filter(event=>channel==="all"||event.channel===channel);
   const newest = filtered.at(-1)?.seq ?? 0;
   const unread = filtered.filter(event=>event.seq>viewed).length;
   useEffect(()=>{
-    if (feed.current && following.current) {
+    if (feed.current && feed.current.clientHeight>0 && following.current) {
       feed.current.scrollTop=feed.current.scrollHeight;
       setViewed(newest);
     }
-  },[newest,section]);
+  },[newest,section,pane]);
   const opened = project && (active.includes(project.status) || ["planning","blocked","stop_unconfirmed"].includes(project.status));
   const lastUpdate = events.at(-1)?.created_at;
   return <main className={section==="workspace" ? "workspace-wrap page" : "wrap page"}>
@@ -163,7 +182,7 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
         {project.spec.supported ? <>
           <dl className="facts"><div><dt>Currency</dt><dd>{project.spec.currency}</dd></div><div><dt>Users</dt><dd>{project.spec.users}</dd></div>
             <div><dt>Storage</dt><dd>{project.spec.storage}</dd></div><div><dt>Example categories</dt><dd>{project.spec.categories?.join(", ")}</dd></div></dl>
-          <h3>Acceptance checks</h3><ul className="check-list">{project.spec.acceptance?.map(check=><li key={check}><Check size={16}/>{check}</li>)}</ul>
+          <Workflow project={project} events={events} compare={compare} file={openArtifact} inspect={inspect} preview/><h3>Acceptance checks</h3><ul className="check-list">{project.spec.acceptance?.map(check=><li key={check}><Check size={16}/>{check}</li>)}</ul>
           <div className="toolbar"><Link className="text-link" href={`${path}/brief`}>Edit assumptions</Link>
             <Button disabled={busy || project.status!=="planning"} onClick={()=>void command("start",{revision:project.revision},"team?follow=1")}>Start recruitment<ArrowRight data-icon="inline-end"/></Button></div>
         </> : <>
@@ -172,20 +191,13 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
           <Link href="/" className="text-link">Start a new brief <ArrowRight size={15}/></Link>
         </>}
       </section>}
-      {section==="team" && <div className="team-board"><Team project={project} onDecision={(decision,source)=>show("Why this agent?",<CompareView decision={decision}/>,source)}/>
+      {section==="team" && <div className="team-board"><Team project={project} onDecision={compare}/>
         {project.status==="blocked" && <Retry project={project} events={events} busy={busy} execute={()=>void command("start",{revision:project.revision})}/>}</div>}
-      {section==="workspace" && <div className="workspace">
-        <aside className="workspace-side panel"><h2>Channels</h2><label className="mobile-channel">Channel
-          <select value={channel} onChange={event=>setChannel(event.target.value)}><option value="all">All activity</option>
-            {Object.entries(channels).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
-          <div className="channel-list">{[["all","All activity"],...Object.entries(channels)].map(([value,label])=>
-            <button key={value} type="button" aria-pressed={channel===value} onClick={()=>setChannel(value)}><span>#</span>{label}</button>)}</div>
-          <div className="side-team"><h2>Team</h2>{project.team?.map(agent=><Link key={agent.id} href={`/agents/${agent.agent_id}`}>
-            <span className="mini-avatar">{agent.name[0]}</span><span>{agent.name}<small>{roles[agent.role]}</small></span></Link>)}</div>
-          <Button className="mobile-inspector" variant="outline" onClick={event=>show("Project details",
-            <Inspector project={project} file={(id,file,source)=>void openArtifact(id,file,source)}/>,event.currentTarget)}>Project details</Button>
-        </aside>
+      {section==="workspace" && <><div className="pane-switch" aria-label="Workspace view">{["plan","activity"].map(key=><Button key={key} variant="outline" aria-pressed={pane===key} onClick={()=>setPane(key)}>{key==="plan"?"Plan":"Activity"}</Button>)}</div>
+        <div className="workspace swarm-workspace" data-pane={pane}>
+        <Workflow project={project} events={events} file={openArtifact} compare={compare} inspect={inspect}/>
         <section className="timeline panel"><div className="timeline-head"><h2>{channel==="all" ? "Project timeline" : channels[channel as keyof typeof channels]}</h2>
+          <label><span className="sr-only">Activity channel</span><select value={channel} onChange={e=>setChannel(e.target.value)}><option value="all">All activity</option>{Object.entries(channels).map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></label>
           {unread ? <Button type="button" variant="outline" size="sm" onClick={()=>{
             if (feed.current) feed.current.scrollTop=feed.current.scrollHeight;
             following.current=true;setViewed(newest);
@@ -195,17 +207,14 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
             following.current=element.scrollHeight-element.scrollTop-element.clientHeight<32;
             if (following.current) setViewed(newest);
           }}>{filtered.map(event=>
-            <TimelineRow key={event.id} event={event} inspect={source=>show(eventNames[event.kind] ?? event.kind,<pre>{JSON.stringify(event.payload,null,2)}</pre>,source)}/>)}
+            <TimelineRow key={event.id} event={event} project={project} inspect={source=>inspect(event,source)}/>)}
             {!filtered.length && <div className="empty-row"><Inbox size={17}/>No updates in this channel.</div>}
           </div>
           {project.status==="blocked" && <Retry project={project} events={events} busy={busy} execute={()=>void command("start",{revision:project.revision},"team?follow=1")}/>}
           <MessageForm disabled={busy || !active.includes(project.status)} team={project.team ?? []} send={(body,recipient)=>command("messages",{body,recipient})}/>
         </section>
-        <aside className="workspace-inspector panel"><Inspector project={project} file={(id,file,source)=>void openArtifact(id,file,source)}/>
-          {project.decisions?.map(decision=><Button key={decision.id} variant="ghost" onClick={event=>show(roles[decision.role],<CompareView decision={decision}/>,event.currentTarget)}>
-            Why this {roles[decision.role]?.toLowerCase()}?<ArrowUpRight data-icon="inline-end"/></Button>)}</aside>
-      </div>}
-      {section==="review" && <Review event={latestCheck} inspect={source=>show("Independent verification evidence",<pre>{JSON.stringify(latestCheck?.payload.evidence,null,2)}</pre>,source)}/>}
+      </div></>}
+      {section==="review" && <Review event={latestCheck} inspect={source=>latestCheck && inspect(latestCheck,source)}/>}
       {section==="delivery" && <Delivery project={project} token={token} path={path} setError={setError}/>}
     </>}
     {drawer && <EvidenceSheet title={drawer.title} close={close}>{drawer.body}</EvidenceSheet>}
@@ -242,7 +251,7 @@ function Team({project,onDecision}:{project:Project;onDecision:(value:Decision,s
       const decision = project.decisions?.findLast(row=>row.role===role);
       return <div className="team-role" key={role} data-accepted={effects && project.status==="recruiting" && agent?.status==="running" ? agent.id : undefined}>
         <span className="agent-icon"><Users size={19}/></span><div>
-        <h3>{label}</h3><p>{agent?.name ?? (decision ? "No eligible agent" : "Waiting for discovery")}</p></div>
+        <h3>{label}</h3><p>{agent?.name ?? (decision ? decision.winner_id ? "Awaiting invitation" : "No eligible agent" : "Waiting for discovery")}</p></div>
         {agent && <Status value={agent.status}/>}
         {decision && <Button variant="outline" size="sm" onClick={event=>onDecision(decision,event.currentTarget)}>Why this agent?</Button>}</div>;
     })}
@@ -254,29 +263,18 @@ function Team({project,onDecision}:{project:Project;onDecision:(value:Decision,s
   </div>)}</section>;
 }
 
-function TimelineRow({event,inspect}:{event:LogEvent;inspect:(source:HTMLElement)=>void}) {
+function TimelineRow({event,project,inspect}:{event:LogEvent;project:Project;inspect:(source:HTMLElement)=>void}) {
   const title = eventNames[event.kind] ?? event.kind.replaceAll(".", " ");
   return <article className="timeline-row">
     <span className="event-icon" data-channel={event.channel}>{event.channel==="checks" ? <ListChecks size={16}/> :
       event.channel==="builds" ? <FileCode2 size={16}/> : <Users size={16}/>}</span>
-    <div className="event-copy"><div className="event-heading"><strong>{event.payload.name ?? title}</strong>
+    <div className="event-copy"><div className="event-heading"><strong>{title}</strong>
       <time className="mono">{new Date(event.created_at).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}</time></div>
-      <p>{event.payload.body ?? event.payload.file ?? event.payload.reason ?? (event.payload.name ? title : event.payload.role ? roles[event.payload.role] : "")}</p>
-      {Object.keys(event.payload).length>0 && event.kind!=="message.sent" &&
+      <p>{eventSummary(event,project)}</p>{event.kind==="message.sent" && <p>{event.payload.body}</p>}
+      {Object.keys(event.payload).length>0 &&
         <button className="subtle-link" type="button" onClick={click=>inspect(click.currentTarget)}>Inspect evidence <ArrowUpRight size={12}/></button>}
     </div>
   </article>;
-}
-
-function Inspector({project,file}:{project:Project;file:(id:string,name:string,source:HTMLElement)=>void}) {
-  return <div className="inspector-content"><h2>Tasks</h2>
-    {Object.entries(roles).map(([role,label])=><div className="spread" key={role}><span>{label}</span>
-      <Status value={project.team?.findLast(agent=>agent.role===role)?.status ?? "waiting"}/></div>)}
-    <h2>Latest files</h2>
-    {project.artifacts?.length ? latestArtifacts(project).map(artifact=>
-      <button className="file-link" type="button" key={artifact.id} onClick={event=>file(artifact.id,artifact.file,event.currentTarget)}><FileCode2 size={15}/>{artifact.file}</button>) :
-      <p className="muted">Artifacts appear after submission.</p>}
-  </div>;
 }
 
 function latestArtifacts(project:Project) {

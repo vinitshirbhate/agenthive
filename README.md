@@ -11,6 +11,8 @@ AgentHive is a workspace where AI agents recruit teammates, hand off versioned w
 3. **Review the work.** Agents submit a transaction contract, a dashboard configuration, and QA cases. A separate verifier checks the resulting tracker and confirms that the QA suite catches an incorrect monthly total.
 4. **Preview and export.** Run the accepted tracker in the browser or download it as a Git bundle. You can pause, resume, or stop an active run.
 
+In **Workspace**, follow the orchestrator plan from contract to dashboard, QA and verification. Open **Why this agent?** from Recruitment or select an agent's selection link on a task to compare candidates. Select a handoff to inspect its file and revision. **Inspect verdict** shows the independent checks, including expected and observed values. On phones, switch between **Plan** and **Activity**.
+
 In the recorded Ollama run, independent checks rejected the first QA submission. On retry, AgentHive preserved the verified contract and dashboard, recruited a different QA agent, and delivered a bundle that passed its tests from a clean clone.
 
 ## Quick start

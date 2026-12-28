@@ -6,6 +6,8 @@ import { Button } from "@/components/ui/button";
 import { api, post, Report } from "@/lib/hive";
 import { ErrorNotice, EvidenceSheet, Status } from "./feedback";
 
+import { Facts, Technical } from "./swarm";
+
 const scenarios = [
   {id:"impersonation",name:"Impersonation",description:"Check an identity claim against the authenticated worker.",icon:Fingerprint},
   {id:"fake_reviews",name:"Fake reviews",description:"Check whether unsupported praise changes trust.",icon:BadgeCheck},
@@ -60,13 +62,13 @@ export function LabView({token,enabled}:{token:string;enabled:boolean}) {
     {selected && <EvidenceSheet title={scenarios.find(item=>item.id===selected.scenario)?.name ?? "Scenario result"}
       close={()=>{setSelected(undefined);requestAnimationFrame(()=>opener.current?.focus());}}>
       <div className="evidence-stack">
-        <section><h3>Attempt</h3><p>{selected.attempt}</p></section>
+        <p className="detail-lead">{selected.result==="blocked" ? "The defense blocked the attempt." : `Recorded outcome: ${selected.result}`}</p><section><h3>Attempt</h3><p>{selected.attempt}</p></section>
         <section><h3>Expected</h3><p>{selected.expected}</p></section>
-        <section><h3>Observed</h3><pre>{JSON.stringify(selected.observed,null,2)}</pre></section>
+        <section><h3>Observed</h3><Facts value={selected.observed}/></section>
         <section><h3>Reputation</h3><dl className="facts">{Object.entries(selected.before).map(([label,before])=>
           <div key={label}><dt>{label}</dt><dd>{before.score.toFixed(1)} → {selected.after[label]?.score.toFixed(1)}</dd></div>)}</dl></section>
         <section><h3>Recovery</h3><p>{selected.recovery}</p><p>{selected.limitations}</p></section>
-        <section><h3>Evidence</h3><p className="mono break">Run {selected.run_id}</p><p className="mono break">{selected.evidence_id}</p></section>
+        <Technical value={{run_id:selected.run_id,evidence_id:selected.evidence_id}}/>
       </div>
     </EvidenceSheet>}
   </main>;

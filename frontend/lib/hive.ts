@@ -21,12 +21,14 @@ export type Agent = {id:string; version_id:string; name:string; owner:string; ro
   outcomes:{id:string;result:string;quality:number|null}[]};
 export type Candidate = {id:string;agent_id:string; name:string; score?:number; exclusions:string[];
   evidence_id:string; parts?:Record<string,number>; matched:string[]; outcome_count:number};
-export type Decision = {id:string; role:string; timestamp:string; policy_version:string; capabilities:string[];
+export type Decision = {id:string; requester_id:string|null; role:string; timestamp:string; policy_version:string; capabilities:string[];
   winner_id:string|null; runner_up_id:string|null; candidates:Candidate[]; weighted_differences:Record<string,number>};
 export type Project = {id:string; brief:string; status:string; revision:number; mode:string; accepted_commit:string|null; last_sequence:number;
   created_at:string; spec:{supported?:boolean; goal?:string; currency?:string; users?:string; storage?:string;
   categories?:string[]; acceptance?:string[]}; decisions?:Decision[]; team?:{id:string;role:string;name:string;
-  status:string;agent_id:string}[]; artifacts?:{id:string;file:string;digest:string;revision:number;assignment_id:string}[]};
+  status:string;agent_id:string;attempt:number;decision_id:string;task_id:string}[];
+  workflow?:{role:string;title:string;depends_on:string[]}[];workflow_recorded?:boolean;
+  artifacts?:{id:string;file:string;digest:string;revision:number;assignment_id:string}[]};
 export type Check = {operation:string;input:Record<string,unknown>;expected:Record<string,unknown>;
   observed:Record<string,unknown>;passed:boolean};
 export type Case = {id:string;passed:boolean;checks:Check[]};

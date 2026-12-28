@@ -121,6 +121,14 @@ class WorkerSubmission(Input):
     envelope: WorkerEnvelope
 
 
+EXPENSE_WORKFLOW = [
+    dict(role="backend_lead", title="Publish expense contract", depends_on=[]),
+    dict(role="frontend", title="Build the dashboard", depends_on=["backend_lead"]),
+    dict(role="qa", title="Write acceptance cases", depends_on=["backend_lead"]),
+    dict(role="verification", title="Verify integrated revision", depends_on=["backend_lead", "frontend", "qa"]),
+]
+
+
 def project_output(row):
     return dict(id=row.id, brief=row.brief, spec=row.spec, status=row.status, revision=row.revision, mode=row.mode,
                 accepted_commit=row.accepted_commit, created_at=row.created_at.replace(tzinfo=timezone.utc).isoformat(),
@@ -189,8 +197,11 @@ def retrieve(project_id: UUID, owner: Owner):
             .join(Version, Assignment.version_id == Version.id).join(Agent, Version.agent_id == Agent.id)
             .where(Assignment.project_id == project.id).order_by(Assignment.created_at)).all()
         artifacts = db.scalars(select(Artifact).where(Artifact.project_id == project.id)).all()
-        return {**project_output(project), "decisions": [{"id": row.id, **row.snapshot} for row in decisions],
-                "team": [dict(id=row.id, role=task.role, name=agent.display_name, agent_id=agent.id, status=row.status)
+        workflow = project.spec.get("workflow", EXPENSE_WORKFLOW if project.spec.get("supported") else [])
+        return {**project_output(project), "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
+                "decisions": [{"id": row.id, "requester_id": row.requester_id, **row.snapshot} for row in decisions],
+                "team": [dict(id=row.id, role=task.role, name=agent.display_name, agent_id=agent.id, status=row.status,
+                              attempt=row.attempt, decision_id=row.decision_id, task_id=task.id)
                          for row, task, agent in assignments],
                 "artifacts": [dict(id=row.id, file=row.kind, digest=row.digest, revision=row.revision,
                                    assignment_id=row.assignment_id) for row in artifacts]}
@@ -214,6 +225,7 @@ def plan(project_id: UUID, body: Plan, owner: Owner, key: Key = None):
                                             "Show category totals for the selected calendar month", "Persist after reload"] if supported else
                                 ["Identify the main user and their first action", "Choose one usable output and define an example",
                                  "Write the expected result and one failure case"])
+            project.spec = {**project.spec, "workflow": EXPENSE_WORKFLOW if supported else []}
             project.status = "planning"
             project.revision += 1
             emit(db, project, "plan.prepared", "team", {"revision": project.revision, "supported": supported})

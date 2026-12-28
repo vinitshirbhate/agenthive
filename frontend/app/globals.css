@@ -261,3 +261,40 @@ pre { color: var(--ink); font: 12px/1.6 var(--font-geist-mono), monospace; paddi
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
+
+.swarm-workspace { grid-template-columns: minmax(300px, .83fr) minmax(0, 1.5fr); gap: 16px; }
+.workflow { min-width: 0; padding: 18px; }
+.workflow header { border-bottom: 1px solid var(--divider); padding-bottom: 12px; }
+.workflow ol { list-style: none; counter-reset: task; padding: 0; margin: 14px 0 0; }
+.workflow li { position: relative; counter-increment: task; margin-left: 10px; padding: 0 0 20px 24px; border-left: 1px solid var(--divider); overflow-wrap: anywhere; }
+.workflow li:last-child { padding-bottom: 0; border-left-color: transparent; }
+.workflow li::before { content: counter(task); position: absolute; left: -11px; top: 1px; width: 21px; line-height: 20px; text-align: center; border: 1px solid var(--divider); border-radius: 50%; background: var(--raised); color: var(--action); font-size: 12px; }
+.workflow .spread { flex-wrap: wrap; gap: 6px; }
+.workflow small,.workflow summary { display: block; color: var(--secondary); }
+.workflow summary { display: list-item; }
+.workflow .subtle-link { margin-right: 12px; }
+.workflow .file-link { margin-block: 5px; }
+.workflow details { margin-top: 8px; }
+.workflow details .spread { padding-block: 4px; }
+.swarm-workspace .timeline-head { flex-wrap: wrap; }
+.swarm-workspace .timeline-head h2 { flex: 1; }
+.evidence-sheet [data-slot=sheet-header] { padding-right: 48px; border-bottom: 1px solid var(--divider); overflow-wrap: anywhere; }
+.evidence-body { padding: 0 20px 24px; overflow-wrap: anywhere; }
+.detail-lead { color: var(--ink); font-size: 17px; line-height: 1.45; }
+.evidence-stack { gap: 18px; }
+.evidence-stack blockquote { padding: 10px 14px; border-left: 2px solid var(--action); background: var(--panel); }
+.readout > div { display: grid; grid-template-columns: minmax(80px,.7fr) minmax(0,1.3fr); gap: 10px; padding-block: 6px; border-bottom: 1px solid var(--divider); }
+.readout dt { color: var(--secondary); }
+.readout .readout > div { display: block; }
+.fact-list { padding-left: 18px; list-style: disc; }
+summary { cursor: pointer; }
+.case-row, .technical { padding-block: 8px; border-top: 1px solid var(--divider); }
+.case-step { padding: 8px 0 8px 12px; }
+.technical summary { color: var(--secondary); }
+.pane-switch { display: none; }
+@media (max-width: 760px) {
+  .swarm-workspace { grid-template-columns: minmax(0,1fr); }
+  .pane-switch { display: flex; gap: 8px; margin-block: 14px; }
+  .pane-switch [aria-pressed=true] { border-color: var(--action); color: var(--action); }
+  .swarm-workspace[data-pane=activity] .workflow, .swarm-workspace[data-pane=plan]:has(.workflow) .timeline { display: none; }
+}
