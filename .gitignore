@@ -9,4 +9,8 @@ node_modules/
 *.tsbuildinfo
 frontend/.env.local
 docs/*
+!docs/agenthive-system-architecture.excalidraw
+!docs/agenthive-user-flow.excalidraw
+!docs/setup.md
+!docs/AI_LOG.md
 
