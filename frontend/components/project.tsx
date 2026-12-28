@@ -193,6 +193,15 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
       </section>}
       {section==="team" && <div className="team-board"><Team project={project} onDecision={compare}/>
         {project.status==="blocked" && <Retry project={project} events={events} busy={busy} execute={()=>void command("start",{revision:project.revision})}/>}</div>}
+      {section==="workspace" && project.coding_enabled && project.status==="delivered" && <section className="panel padded" aria-label="Local coding pilot">
+        <div className="spread"><h2>Backend coding pilot</h2><Status value={project.spec.coding_pilot?.state ?? "ready"}/></div>
+        <p>The assigned lead uses headless Codex and local Ollama to write a Python health endpoint. A separate client checks its response.</p>
+        {["queued","running","stopping","stop_unconfirmed"].includes(project.spec.coding_pilot?.state ?? "") ?
+          <Button variant="outline" disabled={busy || project.spec.coding_pilot?.state==="stopping"} onClick={()=>void command(`coding/${project.spec.coding_pilot?.id}/stop`)}>Stop coding attempt</Button> :
+          <Button variant="outline" disabled={busy} onClick={()=>void command("coding/start")}>Run coding assignment</Button>}
+        {project.spec.coding_pilot?.code && <details><summary>Inspect verified app.py</summary>
+          <pre>{project.spec.coding_pilot.code}</pre><small>SHA-256 {project.spec.coding_pilot.digest}</small></details>}
+      </section>}
       {section==="workspace" && <><div className="pane-switch" aria-label="Workspace view">{["plan","activity"].map(key=><Button key={key} variant="outline" aria-pressed={pane===key} onClick={()=>setPane(key)}>{key==="plan"?"Plan":"Activity"}</Button>)}</div>
         <div className="workspace swarm-workspace" data-pane={pane}>
         <Workflow project={project} events={events} file={openArtifact} compare={compare} inspect={inspect}/>
