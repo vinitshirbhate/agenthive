@@ -1,0 +1,5 @@
+# Only reviewed build inputs enter the image context.
+*
+!Dockerfile
+!gateway.py
+!check.py

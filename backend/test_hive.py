@@ -40,6 +40,34 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(reputation([], 100), 0)
 
 
+class CodingBrokerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_candidate_and_verifier_run_apart(self):
+        from unittest.mock import patch
+        from .codex_broker import Attempt, DockerError
+        attempt = Attempt(str(uuid4()), str(uuid4()), "fixture-image")
+        commands = []
+        exit_code = b"0"
+
+        async def fake_docker(*args, **options):
+            commands.append(args)
+            if args[:2] == ("exec", "-i") and "codex" in args:
+                options["on_line"](b'{"type":"item.completed","item":{"type":"file_change"}}')
+            if args[0] == "exec" and "os.read" in str(args[-1]):
+                return b"# synthetic endpoint fixture"
+            if args[0] == "inspect":
+                return exit_code
+            return b""
+
+        with patch("backend.codex_broker.docker", side_effect=fake_docker), patch.object(attempt, "progress"):
+            result = await attempt.execute()
+            self.assertEqual(result["code"], "# synthetic endpoint fixture")
+            self.assertTrue(any(args[0] == "create" and attempt.name+"-verifier" in args for args in commands))
+            self.assertTrue(any(args[0] == "run" and attempt.name+"-app" in args for args in commands))
+            exit_code = b"1"
+            with self.assertRaisesRegex(DockerError, "verification failed"):
+                await attempt.execute()
+
+
 @unittest.skipUnless(LOCAL_AUTH and LAB_MODE, "Requires the isolated local lab")
 class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -115,6 +143,37 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         destination = target.parent / f"clone-{uuid4().hex}"
         subprocess.run(["git", "clone", str(target), str(destination)], check=True, capture_output=True)
         subprocess.run([sys.executable, str(destination / "test_cases.py")], check=True, capture_output=True)
+
+    async def test_coding_pilot_stop_and_verified_source(self):
+        from unittest.mock import AsyncMock, patch
+        from .coding_pilot import transition
+        from .codex_broker import Attempt, run_attempt
+
+        project, path = await self.start()
+        self.assertEqual((await self.await_terminal(path))["status"], "delivered")
+        readiness = DATA / ("test-ready-" + uuid4().hex)
+        with patch("backend.main.CODEX_PILOT", True), patch("backend.coding_pilot.HEARTBEAT", readiness):
+            await self.post(path + "/coding/start", {}, expected=503)
+            readiness.touch()
+            job = await self.post(path + "/coding/start", {}, "pilot-first")
+            self.assertEqual(await self.post(path + "/coding/start", {}, "pilot-first"), job)
+            await self.post(path + "/coding/start", {}, expected=409)
+            self.assertTrue(transition(project["id"], job["id"], {"queued"}, "running", "Test runner started."))
+            await self.post(path + "/coding/" + job["id"] + "/stop", {})
+            self.assertFalse(transition(project["id"], job["id"], {"running"}, "passed", "Late result."))
+            self.assertTrue(transition(project["id"], job["id"], {"stopping"}, "stopped", "Cleanup confirmed."))
+            next_job = await self.post(path + "/coding/start", {})
+            attempt = Attempt(project["id"], next_job["id"], "test-image")
+            self.assertTrue(transition(project["id"], next_job["id"], {"queued"}, "running", "Started."))
+            with patch.object(attempt, "execute", AsyncMock(return_value={"code": "# fixture"})), \
+                 patch.object(attempt, "cleanup", AsyncMock()) as cleanup:
+                await run_attempt(attempt)
+                cleanup.assert_awaited_once()
+            record = await self.get(path)
+            self.assertEqual(record["spec"]["coding_pilot"]["state"], "passed")
+            self.assertEqual(record["spec"]["coding_pilot"]["code"], "# fixture")
+            self.assertEqual(record["status"], "delivered")
+            readiness.unlink()
 
     async def test_upstash_verifier_uploads_fixed_harness_and_deletes_box(self):
         from types import SimpleNamespace

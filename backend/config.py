@@ -36,3 +36,9 @@ if MODEL_PROVIDER != "replay" and not (MODEL_BASE_URL and MODEL_NAME):
     raise RuntimeError("Configure MODEL_BASE_URL and MODEL_NAME for live execution")
 if LOCAL_AUTH and (not LAB_MODE or not DATABASE_URL.startswith("sqlite")):
     raise RuntimeError("Local test authentication requires a local SQLite lab")
+
+# Optional local headless coding pilot. Docker access belongs to the separate broker.
+CODEX_PILOT = os.getenv("ENABLE_CODEX_PILOT", "false").lower() == "true"
+CODEX_MODEL = os.getenv("CODEX_OLLAMA_MODEL", "qwen3:8b")
+if CODEX_PILOT and not (LAB_MODE and LOCAL_AUTH and DATABASE_URL.startswith("sqlite")):
+    raise RuntimeError("The Codex pilot requires the local SQLite test lab")

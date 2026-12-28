@@ -83,3 +83,7 @@ Local evidence includes a model-backed run, a clean clone of its Git export, a p
 - [Product requirements](docs/prd.md) and [architecture](docs/architecture.md). Open **Architecture** in the app to switch between the system diagram and user flow.
 - [System architecture diagram](docs/agenthive-system-architecture.excalidraw) and [user flow diagram](docs/agenthive-user-flow.excalidraw) for Excalidraw.
 - [Implementation milestones](docs/TASKS.md) and [AI development log](docs/AI_LOG.md)
+
+### Optional local coding pilot
+
+Use Docker Desktop and local Ollama to give a delivered project's backend lead one isolated headless Codex assignment. Follow the attempt in Workspace, stop it, and inspect the independently checked Python endpoint. [Coding pilot setup](docs/setup.md#headless-codex-coding-pilot)
