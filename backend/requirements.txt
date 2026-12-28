@@ -7,3 +7,4 @@ psycopg[binary]==3.3.3
 httpx==0.28.1
 cryptography==46.0.5
 python-dotenv==1.2.1
+upstash-box==0.4.1

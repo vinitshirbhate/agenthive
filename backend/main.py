@@ -15,7 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from starlette.exceptions import HTTPException
 
-from .config import DATA, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, MODEL_PROVIDER, SUPABASE_KEY, SUPABASE_URL
+from .config import (DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, MODEL_PROVIDER,
+                     SUPABASE_KEY, SUPABASE_URL)
 from .db import Agent, Artifact, Assignment, Decision, Event, Incident, Project, Task, Version, transaction, uid
 from .lab import assert_exportable, run_lab
 from .runtime import adapter
@@ -143,7 +144,8 @@ def event_output(row):
 
 @api.get("/config")
 def runtime_config():
-    return dict(local_test_auth=LOCAL_AUTH, mode="replay" if MODEL_PROVIDER == "replay" else "live", lab_mode=LAB_MODE)
+    return dict(local_test_auth=LOCAL_AUTH, mode="replay" if MODEL_PROVIDER == "replay" else "live",
+                lab_mode=LAB_MODE, execution_provider=EXECUTION_PROVIDER)
 
 
 @api.get("/agents")

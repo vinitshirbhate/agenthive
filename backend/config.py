@@ -19,11 +19,17 @@ MODEL_API_KEY = os.getenv("MODEL_API_KEY", "")
 MODEL_NAME = os.getenv("MODEL_NAME", "")
 MODEL_TIMEOUT = float(os.getenv("MODEL_TIMEOUT_SECONDS", "120"))
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
+EXECUTION_PROVIDER = os.getenv(
+    "EXECUTION_PROVIDER", "structured" if LAB_MODE and DATABASE_URL.startswith("sqlite") else "upstash"
+)
+UPSTASH_BOX_API_KEY = os.getenv("UPSTASH_BOX_API_KEY", "")
 
-if os.getenv("ENABLE_UPSTASH", "false").lower() == "true":
-    raise RuntimeError("Upstash execution is unavailable")
-if os.getenv("EXECUTION_PROVIDER", "structured") != "structured":
-    raise RuntimeError("Only the structured adapter is enabled")
+if EXECUTION_PROVIDER not in {"structured", "upstash"}:
+    raise RuntimeError("Unknown execution provider")
+if EXECUTION_PROVIDER == "upstash" and not UPSTASH_BOX_API_KEY:
+    raise RuntimeError("Configure UPSTASH_BOX_API_KEY for Upstash execution")
+if EXECUTION_PROVIDER == "structured" and not (LAB_MODE and DATABASE_URL.startswith("sqlite")):
+    raise RuntimeError("Structured execution is restricted to the local SQLite lab")
 if MODEL_PROVIDER not in {"replay", "ollama", "openai-compatible"}:
     raise RuntimeError("Unknown model provider")
 if MODEL_PROVIDER != "replay" and not (MODEL_BASE_URL and MODEL_NAME):

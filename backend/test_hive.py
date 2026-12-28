@@ -1,7 +1,10 @@
 import asyncio
+import json
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -112,6 +115,88 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         destination = target.parent / f"clone-{uuid4().hex}"
         subprocess.run(["git", "clone", str(target), str(destination)], check=True, capture_output=True)
         subprocess.run([sys.executable, str(destination / "test_cases.py")], check=True, capture_output=True)
+
+    async def test_upstash_verifier_uploads_fixed_harness_and_deletes_box(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from .upstash_executor import REMOTE_FILES, verify_in_upstash
+
+        evidence = {
+            "passed": True, "verdicts": {"backend_lead": True, "frontend": True, "qa": True},
+            "hidden": [], "submitted": [], "mutation": [], "mutant_detected": True, "dashboard_bound": True,
+        }
+        writes, commands = [], []
+
+        class Files:
+            async def mkdir(self, path, *, parents=False):
+                return None
+
+            async def write(self, **kwargs):
+                writes.append(kwargs)
+
+        class Exec:
+            async def command(self, command):
+                commands.append(command)
+                return SimpleNamespace(
+                    exit_code=0,
+                    stdout=json.dumps(evidence) if len(commands) == 2 else "",
+                )
+
+        box = SimpleNamespace(files=Files(), exec=Exec(), delete=AsyncMock())
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary)
+            for name in ("expense-contract.v1.json", "dashboard.v1.json", "cases.v1.json"):
+                (config / name).write_text("{}", encoding="utf-8")
+            with patch("backend.upstash_executor.AsyncEphemeralBox.create", new=AsyncMock(return_value=box)) as create:
+                result = await verify_in_upstash(config)
+
+        self.assertEqual(result, evidence)
+        self.assertEqual(create.await_args.kwargs["runtime"], "python")
+        self.assertEqual(create.await_args.kwargs["ttl"], 900)
+        self.assertEqual(create.await_args.kwargs["network_policy"]["mode"], "custom")
+        self.assertEqual(len(writes), len(REMOTE_FILES) + 3)
+        self.assertEqual(commands[0].split()[0:3], ["python", "-m", "pip"])
+        self.assertIn("backend.remote_verify", commands[1])
+        self.assertNotIn("UPSTASH_BOX_API_KEY", commands[1])
+        box.delete.assert_awaited_once()
+
+    async def test_upstash_execution_provider_uses_remote_verifier(self):
+        from unittest.mock import AsyncMock, patch
+        from .runtime import verify_revision
+
+        evidence = {"passed": True}
+        with patch("backend.runtime.EXECUTION_PROVIDER", "upstash"), patch(
+            "backend.runtime.verify_in_upstash", new=AsyncMock(return_value=evidence)
+        ) as verify_remote:
+            result = await verify_revision(Path("unused"))
+        self.assertEqual(result, evidence)
+        verify_remote.assert_awaited_once_with(Path("unused"))
+
+    async def test_upstash_verifier_deletes_box_on_harness_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from .upstash_executor import verify_in_upstash
+
+        class Files:
+            async def mkdir(self, path, *, parents=False):
+                return None
+
+            async def write(self, **kwargs):
+                return None
+
+        class Exec:
+            async def command(self, command):
+                return SimpleNamespace(exit_code=1, stdout="failure")
+
+        box = SimpleNamespace(files=Files(), exec=Exec(), delete=AsyncMock())
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary)
+            for name in ("expense-contract.v1.json", "dashboard.v1.json", "cases.v1.json"):
+                (config / name).write_text("{}", encoding="utf-8")
+            with patch("backend.upstash_executor.AsyncEphemeralBox.create", new=AsyncMock(return_value=box)):
+                with self.assertRaisesRegex(RuntimeError, "install the pinned"):
+                    await verify_in_upstash(config)
+        box.delete.assert_awaited_once()
 
     async def test_labs(self):
         for scenario in ("impersonation", "fake_reviews", "bad_work"):

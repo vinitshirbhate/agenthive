@@ -298,3 +298,29 @@ summary { cursor: pointer; }
   .pane-switch [aria-pressed=true] { border-color: var(--action); color: var(--action); }
   .swarm-workspace[data-pane=activity] .workflow, .swarm-workspace[data-pane=plan]:has(.workflow) .timeline { display: none; }
 }
+
+.architecture-board { padding: clamp(16px, 3vw, 30px); }
+.architecture-path { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 22px; margin: 22px 0 28px; padding: 0; list-style: none; }
+.architecture-path li { position: relative; min-width: 0; }
+.architecture-tile { display: flex; align-items: flex-start; gap: 10px; height: 100%; padding: 12px; border: 1px solid var(--divider); border-radius: 10px; background: var(--canvas); }
+.architecture-path .architecture-tile { flex-direction: column; }
+.architecture-icon { display: grid; flex: 0 0 auto; place-items: center; width: 34px; height: 34px; border-radius: 8px; color: var(--action); background: var(--raised); }
+.architecture-tile p { margin-top: 4px; font-size: 13px; line-height: 1.45; }
+.architecture-arrow { position: absolute; top: 50%; left: calc(100% + 2px); transform: translateY(-50%); color: var(--action); }
+.architecture-arrow svg:last-child { display: none; }
+.architecture-branches { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding-top: 16px; border-top: 1px solid var(--divider); }
+@media (max-width: 920px) {
+  .architecture-path { grid-template-columns: 1fr; gap: 22px; }
+  .architecture-path .architecture-tile { flex-direction: row; }
+  .architecture-arrow { top: calc(100% + 2px); left: 20px; transform: none; }
+  .architecture-arrow svg:first-child { display: none; }
+  .architecture-arrow svg:last-child { display: block; }
+}
+@media (max-width: 560px) {
+  .architecture-branches { grid-template-columns: 1fr; }
+  .topbar { height: auto; }
+  .top-inner { grid-template-columns: 1fr auto; gap: 0 10px; padding-top: 8px; }
+  .topbar nav { grid-column: 1 / -1; grid-row: 2; gap: 0; justify-content: space-between; min-height: 40px; }
+  .topbar nav a { min-height: 40px; }
+  .nav-end { grid-column: 2; grid-row: 1; }
+}

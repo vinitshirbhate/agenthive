@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, ReactNode, useEffect, useRef, useState } from "react";
 import { ArrowDownRight, ArrowLeft, ArrowRight, ArrowUpRight, AudioLines, Check, ChevronRight,
-  Command, FolderOpen, Orbit, ShieldCheck, Sparkles, Users } from "lucide-react";
+  Command, FolderOpen, Network, Orbit, ShieldCheck, Sparkles, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -16,6 +16,7 @@ import { Agent, Project, Runtime, api, post, roles, supabase } from "@/lib/hive"
 import { ErrorNotice, Status } from "./feedback";
 import { ProjectView } from "./project";
 import { LabView } from "./lab";
+import { ArchitectureView } from "./architecture";
 
 const sample = "Track my expenses and show monthly totals by category.";
 
@@ -26,6 +27,7 @@ function Nav({section, runtime, onSignOut}:{section?:string;runtime?:Runtime;onS
       <Link href="/projects" aria-current={section==="projects" ? "page" : undefined}><FolderOpen size={15}/>Projects</Link>
       <Link href="/discover" aria-current={["discover","agents"].includes(section ?? "") ? "page" : undefined}><Users size={15}/>Agents</Link>
       <Link href="/security" aria-current={section==="security" ? "page" : undefined}><ShieldCheck size={15}/>Security</Link>
+      <Link href="/architecture" aria-current={section==="architecture" ? "page" : undefined}><Network size={15}/>Architecture</Link>
     </nav>
     <div className="nav-end">
       {runtime && <span className="runtime-label"><span/>{runtime.mode === "live" ? "Live runtime" : "Replay runtime"}</span>}
@@ -91,7 +93,8 @@ export function Hive({segments}:{segments:string[]}) {
     else void supabase?.auth.signOut();
   };
   let content: ReactNode;
-  if (!token || !runtime) content = <SignIn runtime={runtime} error={error} onLocal={() => {
+  if (root === "architecture") content = <ArchitectureView userFlow={id==="user-flow"}/>;
+  else if (!token || !runtime) content = <SignIn runtime={runtime} error={error} onLocal={() => {
     sessionStorage.removeItem("agenthive.test");
     setToken("agenthive-local-test");
   }}/>;

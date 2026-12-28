@@ -38,7 +38,7 @@ export type LogEvent = {id:string; seq:number; channel:string;kind:string;assign
   dashboard_bound:boolean;verdicts:Record<string,boolean|null>}; [key:string]:unknown}};
 export type Report = {run_id:string;scenario:string;attempt:string;expected:string;result:string;recovery:string;
   observed:Record<string,unknown>;before:Record<string,Trust>;after:Record<string,Trust>;evidence_id:string;limitations:string};
-export type Runtime = {local_test_auth:boolean; mode:string; lab_mode:boolean};
+export type Runtime = {local_test_auth:boolean; mode:string; lab_mode:boolean; execution_provider:string};
 
 export async function api<T>(path:string, token:string, options:RequestInit = {}):Promise<T> {
   const result = await response(path, token, options);
