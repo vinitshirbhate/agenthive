@@ -26,6 +26,7 @@ from .services import ACTIVE, OPEN, artifact_data, emit, fail, idempotent, owned
 from .starter.app import create_app
 from .verification import digest, encoded
 from .web_plan import generate_web_plan
+from .web_source import RUNTIMES, generate_source, load_source, save_source
 
 logger = logging.getLogger(__name__)
 
@@ -347,6 +348,60 @@ def approve_web_plan(project_id: UUID, body: Start, owner: Owner, key: Key = Non
                 emit(db, project, "plan.approved", "team", {"revision": project.revision})
             return project_output(project)
         return idempotent(db, owner, f"approve-web-plan:{project_id}", key, body.model_dump(), approve)
+
+
+@api.post("/projects/{project_id}/web-source")
+async def draft_web_source(project_id: UUID, body: Start, owner: Owner):
+    def approved(project):
+        plan = project.spec.get("web_plan")
+        if project.status != "planning" or project.revision != body.revision or project.spec.get("approved_revision") != body.revision:
+            fail(409, "approval_required", "Approve the current web plan before generating source")
+        if not plan or plan["runtime"] not in RUNTIMES:
+            fail(422, "source_runtime_unsupported", "Source drafts currently support static sites and Python web apps")
+        return plan
+
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        plan = approved(project)
+        if existing := project.spec.get("source_draft"):
+            return existing
+        brief = project.brief
+    if MODEL_PROVIDER == "replay":
+        fail(503, "source_model_unavailable", "Configure a live model to draft source")
+    try:
+        draft = await generate_source(brief, plan)
+        record = draft.revision(plan, body.revision)
+    except httpx.TimeoutException:
+        fail(504, "source_model_timeout", "The source model took too long. Try again.")
+    except (httpx.HTTPError, ValueError, TypeError, LookupError) as error:
+        logger.warning("Web source generation failed: %s", type(error).__name__)
+        fail(502, "source_generation_failed", "The model did not return a valid source draft")
+
+    with transaction(write=True) as db:
+        project = owned(db, str(project_id), owner, lock=True)
+        approved(project)
+        if existing := project.spec.get("source_draft"):
+            return existing
+        save_source(DATA, project.id, record)
+        summary = {key: record[key] for key in ("runtime", "entry", "plan_revision", "digest")}
+        summary["files"] = [{key: file[key] for key in ("path", "task_id", "sha256")} for file in record["files"]]
+        project.spec = {**project.spec, "source_draft": summary}
+        emit(db, project, "source.drafted", "builds", {"revision": project.revision, "digest": record["digest"],
+                                                       "files": len(record["files"])})
+        return summary
+
+
+@api.get("/projects/{project_id}/web-source")
+def read_web_source(project_id: UUID, owner: Owner):
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        summary = project.spec.get("source_draft")
+        if not summary:
+            fail(404, "source_draft_missing", "Generate source for the current plan first")
+        try:
+            return load_source(DATA, project.id, summary["digest"])
+        except (OSError, ValueError, KeyError):
+            fail(409, "source_draft_unavailable", "The saved source draft is unavailable or failed its integrity check")
 
 
 @api.get("/projects/{project_id}/events")

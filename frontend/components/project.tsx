@@ -133,6 +133,17 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
       show(file,<div className="evidence-stack"><p className="detail-lead">{author?.name ?? "Contributor"} submitted this file{record && ` for revision ${record.revision}`}.</p><section><h3>File contents</h3><Facts value={fields}/></section><Technical value={artifact}/></div>,source);
     } catch (error) {setError((error as Error).message);}
   }
+  async function inspectSource(source:HTMLElement) {
+    try {
+      const draft=await api<{files:{path:string;task_id:string;content:string}[]}>(`${path}/web-source`,token);
+      const names=new Map(project?.spec.web_plan?.tasks.map(task=>[task.id,task.title]));
+      show("Unverified source draft",<div className="evidence-stack">{draft.files.map(file=>
+        <details key={file.path}><summary>{file.path}</summary>
+          <p className="muted">{names.get(file.task_id) ?? file.task_id}</p>
+          <pre className="overflow-auto">{file.content}</pre>
+        </details>)}</div>,source);
+    } catch (error) {setError((error as Error).message);}
+  }
   function compare(decision:Decision,source:HTMLElement) {
     const requester=project?.team?.find(a=>a.agent_id===decision.requester_id)?.name ?? "Orchestrator";
     show(`Why this ${roles[decision.role]?.toLowerCase()}?`,<><p className="detail-lead">{requester} requested this comparison.</p><CompareView decision={decision}/></>,source);
@@ -206,6 +217,20 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
           <ul className="check-list">{project.spec.acceptance?.map(check=><li key={check}><ArrowRight size={16}/>{check}</li>)}</ul>
           <Link href="/" className="text-link">Start a new brief <ArrowRight size={15}/></Link>
         </>}
+        {project.spec.approved_revision===project.revision && project.spec.web_plan &&
+          ["static","python-web"].includes(project.spec.web_plan.runtime) &&
+          <section className="evidence-stack">
+            <h3>Source draft</h3>
+            {project.spec.source_draft ? <>
+              <p className="muted">{project.spec.source_draft.files.length} files · Unverified</p>
+              <p className="commit"><GitCommitHorizontal size={18}/>
+                <span className="mono break" title="Source revision digest">{project.spec.source_draft.digest}</span>
+              </p>
+              <Button variant="outline" onClick={event=>void inspectSource(event.currentTarget)}>Inspect draft files</Button>
+            </> : <Button variant="outline" disabled={busy || !project.web_planning_enabled}
+              onClick={()=>void command("web-source",{revision:project.revision})}
+            >{busy ? "Generating source…" : "Generate source draft"}</Button>}
+          </section>}
       </section>}
       {section==="team" && <div className="team-board"><Team project={project} onDecision={compare}/>
         {project.status==="blocked" && <Retry project={project} events={events} busy={busy} execute={()=>void command("start",{revision:project.revision})}/>}</div>}

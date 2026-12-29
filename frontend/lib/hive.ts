@@ -25,8 +25,10 @@ export type Decision = {id:string; requester_id:string|null; role:string; timest
   winner_id:string|null; runner_up_id:string|null; candidates:Candidate[]; weighted_differences:Record<string,number>};
 export type WebPlan = {title:string; deliverable:string; runtime:string; reason:string|null;
   tasks:{id:string; title:string; outcome:string; role:string; skills:string[]; depends_on:string[]; checks:string[]}[]};
+export type SourceDraft = {digest:string; plan_revision:number; entry:string; runtime:string;
+  files:{path:string; task_id:string; sha256:string}[]};
 export type Project = {coding_enabled?:boolean; web_planning_enabled?:boolean; execution_enabled?:boolean; id:string; brief:string; status:string; revision:number; mode:string; accepted_commit:string|null; last_sequence:number;
-  created_at:string; spec:{supported?:boolean; goal?:string; currency?:string; users?:string; storage?:string; web_plan?:WebPlan; approved_revision?:number;
+  created_at:string; spec:{supported?:boolean; goal?:string; currency?:string; users?:string; storage?:string; web_plan?:WebPlan; approved_revision?:number; source_draft?:SourceDraft;
   coding_pilot?:{id:string;state:string;code?:string;digest?:string}; categories?:string[]; acceptance?:string[]}; decisions?:Decision[]; team?:{id:string;role:string;name:string;
   status:string;agent_id:string;attempt:number;decision_id:string;task_id:string}[];
   workflow?:{role:string;title:string;depends_on:string[]}[];workflow_recorded?:boolean;

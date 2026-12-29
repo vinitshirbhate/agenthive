@@ -85,8 +85,73 @@ class WebPlannerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(model.await_count, 2)
 
 
+class WebSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_source_probe_uses_internal_network_and_separate_checker(self):
+        from unittest.mock import AsyncMock, patch
+        from .web_source_probe import probe
+
+        commands = []
+
+        async def capture(*args, **kwargs):
+            commands.append(args)
+            return b"0" if args[0] == "inspect" else b""
+
+        with patch("backend.web_source_probe.docker", new=AsyncMock(side_effect=capture)), \
+                patch("backend.web_source_probe.provision", new=AsyncMock(side_effect=capture)):
+            await probe({"runtime": "python-web", "files": [{"path": "app.py", "content": "print('fixture')"}]})
+        self.assertIn("--internal", commands[0])
+        containers = [cmd for cmd in commands if cmd[0] == "create"]
+        self.assertEqual(len(containers), 2)
+        self.assertTrue(all("--cap-drop" in cmd and "--read-only" in cmd and "-p" not in cmd for cmd in containers))
+        self.assertTrue(containers[0][2].endswith("-app"))
+        self.assertTrue(containers[1][2].endswith("-check"))
+        self.assertTrue(any(cmd[:3] == ("network", "ls", "-q") for cmd in commands))
+
+    async def test_source_revision_rejects_unsafe_and_unattributed_files(self):
+        from .web_source import SourceDraft
+
+        plan = {"runtime": "static", "tasks": [{"id": "frontend"}]}
+        root = dict(path="index.html", task_id="frontend", content="<h1>Fixture</h1>")
+        first = SourceDraft(files=[root]).revision(plan, 1)
+        self.assertNotEqual(first["digest"], SourceDraft(files=[root]).revision(plan, 2)["digest"])
+        for row in (dict(root, path="../outside.html"), dict(root, path="INDEX.html"), dict(root, path="index.html/ui.js"),
+                    dict(root, path="other.html", task_id="missing")):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                SourceDraft(files=[root, row]).revision(plan, 1)
+
+
 @unittest.skipUnless(LOCAL_AUTH and LAB_MODE, "Requires the isolated local lab")
 class WorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_approved_web_source_is_saved_and_owner_scoped(self):
+        from unittest.mock import AsyncMock, patch
+        from .web_plan import WebPlan
+        from .web_source import SourceDraft
+
+        brief = "Build a synthetic portfolio gallery"
+        project = await self.post("/projects", {"brief": brief})
+        path = f"/projects/{project['id']}"
+        plan = WebPlan(title="Gallery", deliverable="Browsable gallery", runtime="static", reason=None,
+                       tasks=[dict(id="gallery", title="Build the gallery", outcome="Project cards",
+                                   role="frontend", skills=["html"], depends_on=[], checks=["Cards render"])])
+        draft = SourceDraft(files=[dict(path="index.html", task_id="gallery", content="<h1>Gallery</h1>")])
+        with patch("backend.main.MODEL_PROVIDER", "ollama"), \
+                patch("backend.main.generate_web_plan", new=AsyncMock(return_value=plan)), \
+                patch("backend.main.generate_source", new=AsyncMock(return_value=draft)) as generate:
+            planned = await self.post(path + "/web-plan", {"brief": brief, "revision": project["revision"]})
+            revision = {"revision": planned["revision"]}
+            await self.post(path + "/web-source", revision, expected=409)
+            await self.post(path + "/web-plan/approve", revision)
+            summary = await self.post(path + "/web-source", revision)
+            self.assertEqual(await self.post(path + "/web-source", revision), summary)
+            source = await self.get(path + "/web-source")
+            self.assertEqual(source["digest"], summary["digest"])
+            self.assertEqual(source["files"][0]["content"], "<h1>Gallery</h1>")
+            generate.assert_awaited_once()
+            outsider = {"Authorization": "Bearer agenthive-local-isolation-test"}
+            self.assertEqual((await self.client.get("/api/v1" + path + "/web-source", headers=outsider)).status_code, 404)
+            await self.post(path + "/web-plan", {"brief": brief + " with captions", **revision})
+            self.assertEqual((await self.client.get("/api/v1" + path + "/web-source")).status_code, 404)
+
     async def asyncSetUp(self):
         seed()
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
