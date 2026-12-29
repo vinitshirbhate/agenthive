@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 from contextlib import asynccontextmanager
 from datetime import timezone
@@ -17,13 +18,16 @@ from starlette.exceptions import HTTPException
 
 from .config import (CODEX_PILOT, DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, MODEL_PROVIDER,
                      SUPABASE_KEY, SUPABASE_URL)
-from .db import Agent, Artifact, Assignment, Decision, Event, Incident, Project, Task, Version, transaction, uid
+from .db import Agent, Artifact, Assignment, Command, Decision, Event, Incident, Project, Task, Version, transaction, uid
 from .lab import assert_exportable, run_lab
 from .runtime import adapter
 from .seed import LOCAL_OWNER
 from .services import ACTIVE, OPEN, artifact_data, emit, fail, idempotent, owned, profile, worker_action
 from .starter.app import create_app
-from .verification import encoded
+from .verification import digest, encoded
+from .web_plan import generate_web_plan
+
+logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifecycle(_app):
@@ -97,6 +101,11 @@ class Plan(Input):
 
 class Start(Input):
     revision: int = Field(ge=1)
+
+
+class WebPlanRequest(Input):
+    brief: str = Field(min_length=8, max_length=800)
+    revision: int = Field(ge=0)
 
 
 class Message(Input):
@@ -201,6 +210,7 @@ def retrieve(project_id: UUID, owner: Owner):
         artifacts = db.scalars(select(Artifact).where(Artifact.project_id == project.id)).all()
         workflow = project.spec.get("workflow", EXPENSE_WORKFLOW if project.spec.get("supported") else [])
         return {**project_output(project), "coding_enabled": CODEX_PILOT, "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
+                "web_planning_enabled": MODEL_PROVIDER != "replay", "execution_enabled": EXECUTION_PROVIDER != "disabled",
                 "decisions": [{"id": row.id, "requester_id": row.requester_id, **row.snapshot} for row in decisions],
                 "team": [dict(id=row.id, role=task.role, name=agent.display_name, agent_id=agent.id, status=row.status,
                               attempt=row.attempt, decision_id=row.decision_id, task_id=task.id)
@@ -214,6 +224,8 @@ def plan(project_id: UUID, body: Plan, owner: Owner, key: Key = None):
     with transaction(write=True) as db:
         def calculate():
             project = owned(db, str(project_id), owner, lock=True)
+            if project.spec.get("workflow_version") == "web-v1":
+                fail(409, "workflow_changed", "Use the web plan editor for this project")
             if project.status not in ("draft", "planning"):
                 fail(409, "plan_frozen", "This project plan is frozen")
             categories = [category.strip() for category in body.categories.split(",")]
@@ -235,6 +247,54 @@ def plan(project_id: UUID, body: Plan, owner: Owner, key: Key = None):
         return idempotent(db, owner, f"plan:{project_id}", key, body.model_dump(), calculate)
 
 
+@api.post("/projects/{project_id}/web-plan")
+async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Key = None):
+    payload = body.model_dump()
+    action = f"web-plan:{project_id}"
+    brief = body.brief.strip()
+    if len(brief) < 8:
+        fail(422, "brief_invalid", "Describe what you would like to build")
+    if not key:
+        fail(422, "idempotency_required", "Send an Idempotency-Key header")
+
+    def check(project):
+        if project.lab or project.status not in ("draft", "planning"):
+            fail(409, "plan_frozen", "This project plan is frozen")
+        if project.revision != body.revision:
+            fail(409, "stale_plan", "Refresh the project before editing its plan")
+
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        previous = db.scalar(select(Command).where(Command.owner_id == owner, Command.action == action, Command.key == key))
+        if previous:
+            if previous.payload_digest != digest(payload):
+                fail(409, "idempotency_collision", "The request key was used with different data")
+            return previous.result
+        check(project)
+    if MODEL_PROVIDER == "replay":
+        fail(503, "planner_unavailable", "Configure a live model to generate a web project plan")
+    try:
+        plan = await generate_web_plan(brief)
+    except httpx.TimeoutException:
+        fail(504, "planner_timeout", "The planning model took too long. Try a shorter brief or a faster model.")
+    except (httpx.HTTPError, ValueError, TypeError, LookupError) as error:
+        logger.warning("Web plan generation failed: %s", type(error).__name__)
+        fail(502, "planner_failed", "The planning model could not return a valid plan. Try again.")
+
+    with transaction(write=True) as db:
+        def save():
+            project = owned(db, str(project_id), owner, lock=True)
+            check(project)
+            project.brief = brief
+            project.spec = {"workflow_version": "web-v1", "web_plan": plan.model_dump(mode="json")}
+            project.status = "planning"
+            project.revision += 1
+            emit(db, project, "plan.prepared", "team", {"revision": project.revision, "workflow_version": "web-v1",
+                                                         "supported": plan.runtime != "unsupported"})
+            return project_output(project)
+        return idempotent(db, owner, action, key, payload, save)
+
+
 @api.post("/projects/{project_id}/start", status_code=202)
 async def start(project_id: UUID, body: Start, owner: Owner, key: Key = None):
     dispatch = False
@@ -242,8 +302,15 @@ async def start(project_id: UUID, body: Start, owner: Owner, key: Key = None):
         def schedule():
             nonlocal dispatch
             project = owned(db, str(project_id), owner, lock=True)
+            if EXECUTION_PROVIDER == "disabled":
+                fail(503, "execution_disabled", "Project builds are disabled in this workspace")
             if project.status not in ("planning", "blocked") or project.revision != body.revision:
                 fail(409, "stale_plan", "Refresh the project before starting")
+            if project.spec.get("workflow_version") == "web-v1":
+                web = project.spec["web_plan"]
+                if web["runtime"] == "unsupported":
+                    fail(422, "unsupported_brief", web["reason"])
+                fail(409, "web_execution_unavailable", "Web project execution is not configured")
             if not project.spec.get("supported") or project.lab:
                 fail(422, "unsupported_brief", "Execution supports synthetic expense trackers")
             if project.mode != ("replay" if MODEL_PROVIDER == "replay" else "live"):
@@ -261,6 +328,25 @@ async def start(project_id: UUID, body: Start, owner: Owner, key: Key = None):
     if dispatch:
         adapter.start(str(project_id), spec)
     return result
+
+
+@api.post("/projects/{project_id}/web-plan/approve")
+def approve_web_plan(project_id: UUID, body: Start, owner: Owner, key: Key = None):
+    with transaction(write=True) as db:
+        def approve():
+            project = owned(db, str(project_id), owner, lock=True)
+            if project.status != "planning" or project.revision != body.revision:
+                fail(409, "stale_plan", "Refresh the project before approving its plan")
+            plan = project.spec.get("web_plan")
+            if not plan:
+                fail(409, "web_plan_missing", "Generate a web project plan before approving it")
+            if plan["runtime"] == "unsupported":
+                fail(422, "unsupported_brief", plan["reason"])
+            if project.spec.get("approved_revision") != project.revision:
+                project.spec = {**project.spec, "approved_revision": project.revision}
+                emit(db, project, "plan.approved", "team", {"revision": project.revision})
+            return project_output(project)
+        return idempotent(db, owner, f"approve-web-plan:{project_id}", key, body.model_dump(), approve)
 
 
 @api.get("/projects/{project_id}/events")

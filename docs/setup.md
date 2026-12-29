@@ -18,6 +18,10 @@ Run one API scheduler process. The project event history and artifacts persist i
 
 ## Authorized live model sessions
 
+For a new web-app draft with a live model configured, open **Project brief**, enter the desired app, and select **Generate plan**. The plan shows the target runtime, individual tasks, skills, dependencies, and acceptance checks. Edit the brief to generate another revision, or approve the current revision. A revision change clears its prior approval. Web-app planning and approval are available before the remote build and preview are connected. The SQLite replay profile retains the expense tracker workflow.
+
+Run `python -m backend.preflight` from the repository root to check the planned hosted profile. It reports missing settings, compares the frontend and backend Supabase settings, and checks the migration level and registry in the dedicated test database. Use live provider checks to establish Box or Codex connectivity.
+
 Set `MODEL_PROVIDER=ollama`, `MODEL_BASE_URL=http://127.0.0.1:11434` and `MODEL_NAME` to an installed local model to use Ollama's structured output API. For a Chat Completions runner, use `MODEL_PROVIDER=openai-compatible` and its base URL, typically ending in `/v1`. The selected model must support JSON object responses. Supply `MODEL_API_KEY` only if the test runner requires it. Use an authorized no-spend test runner and synthetic briefs. For a live run, create a fresh project after restarting the API. [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
 
 The backend lead, frontend specialist and QA specialist have separate conversation histories, assignments and signing credentials. The lead requests the two specialist roles, sees the ranked comparisons and returns invitation decisions. The server enforces the winning candidate, grants each assignment only its role tools, and stages typed JSON. A separate deterministic verifier runs independent acceptance checks and checks whether the submitted QA suite detects an incorrect total.
@@ -33,6 +37,18 @@ The Upstash MCP is for coding-agent resource management; the application uses th
 ## Dedicated Supabase test project
 
 Set `LOCAL_TEST_AUTH=false`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` and a `DATABASE_URL` for a migration-capable database owner on the dedicated project. Use a direct or session-pooler Postgres connection. Run the Alembic migration against that database, then seed only if the installation is isolated and `LAB_MODE=true`. Create dedicated synthetic test users in Supabase Auth with email and password.
+
+For a Supabase-only smoke test, set `EXECUTION_PROVIDER=disabled` and `LAB_MODE=false` in the serving API. You can sign in, save drafts, and read project events while execution is disabled. Run `python -m backend.preflight --profile supabase` to check connectivity, migration level, registry readiness, and matching public settings without using Upstash or Codex. Run the migration only after reviewing the hosted schema and approving its changes.
+
+The Supabase CLI is a frontend development dependency. From the repository root, use `pnpm --dir frontend exec supabase login` for interactive sign-in and `pnpm --dir frontend exec supabase --workdir .. link --project-ref <project-ref>` to link the repository-level config.
+
+For the hosted isolation check, create two confirmed synthetic email-and-password users in Supabase Auth. Use the ignored `frontend/.supabase-smoke.env` file for `SUPABASE_TEST_A_EMAIL`, `SUPABASE_TEST_A_PASSWORD`, `SUPABASE_TEST_B_EMAIL`, and `SUPABASE_TEST_B_PASSWORD`. With FastAPI running in the Supabase-only profile, run the following from the repo root after approving the test writes:
+
+```powershell
+node --env-file=frontend/.env.local --env-file=frontend/.supabase-smoke.env frontend/scripts/supabase-smoke.mjs
+```
+
+The check signs in, reads the marketplace, creates two synthetic drafts, and tests isolation through FastAPI, the Data API, and Realtime. It prints the draft IDs for inspection and leaves the drafts available.
 
 Set `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` and optionally `NEXT_PUBLIC_API_BASE_URL` in `frontend/.env.local`. Enable the project's Realtime publication for the migrated events table. The API validates the user session and owner scope. The browser uses an authorized event subscription as a signal to catch up from the last sequence, with polling as a fallback.
 

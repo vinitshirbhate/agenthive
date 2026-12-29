@@ -23,3 +23,27 @@ The workspace revision added a persisted expense workflow, input dispatch events
 | Submission evidence | Captured the actual live project history, fresh lab runs, and a project stopped during recruitment. Rendered the design and results summary from the Markdown evidence. | Verified that the recording is an 85-second H.264 video and that the summary is a single A4 page. |
 
 The headless Codex pilot separates Docker access into a local broker. An initial design risk was cancelling a Docker create call before cleanup could see the resulting container. The broker waits for the bounded creation call before enumerating job resources. Regression checks cover request idempotency, cancellation, late verdict rejection and source publication. The frontend built successfully, and local Ollama returned a Responses API result from qwen3:8b. The worker container could not be exercised here because Docker Desktop was unavailable.
+
+## General web-app release planning
+
+Added 19 individually verifiable goals to the active implementation plan, covering general briefs, remote coding, durable handoffs, independent checks, and preview before download. Corrected the earlier expense-only acceptance assumption by requiring independent portfolio and booking runs. The existing M0–M5 history was preserved. Each new goal starts open and calls for a progress message with its verification evidence when achieved.
+
+Implemented model-generated web plans through the existing Ollama or OpenAI-compatible transport. Added schema and dependency validation, owner-scoped edits and revision approval, and a project view that displays skills, prerequisites, and checks. Kept generic plans out of the legacy expense executor. Added a read-only hosted-profile preflight and confirmed it reports absent settings by name with live providers marked untested.
+
+The first live planner run produced a static portfolio plan, then the booking request returned a planning error. Reduced the requested plan size and surfaced model timeouts separately. Verified the historical expense fallback by removing a recorded workflow in the isolated test, retrieving its evidence, and downloading and cloning the accepted bundle.
+
+A second live model supplied invalid task references. Updated the planner to sort valid dependencies, reject broken references and cycles, and ask for one schema correction. A mocked model test verifies that a malformed graph can be replaced by a valid graph in the same request.
+
+Live Qwen then returned a valid SQLite booking plan and explained why native SwiftUI is unsupported. The booking plan also suggested login and deployment beyond the brief. Tightened the planner instructions to avoid those additions unless needed.
+
+## Supabase connection setup
+
+Installed the Supabase plugin and pinned CLI 2.84.2 after the latest CLI stalled while linking its Windows package. Initialized the repository-level Supabase config and created ignored local env files containing the project's public settings. Added a Supabase-only profile so Auth and project state can be tested with builds disabled. The hosted Auth health endpoint returned HTTP 200. The local regression confirmed that a draft stays readable and a disabled build cannot dispatch. CLI sign-in, linking, schema inspection, and hosted migration approval remain pending.
+
+Confirmed CLI sign-in and linked the workspace. The direct database hostname failed to resolve, but the Session pooler accepted the configured password. A read-only connection found an empty public schema, a Supabase Auth schema, and the Realtime publication with no public tables enrolled. No migration or seed was run.
+
+After the user approved the migration, applied Alembic revision `001` through the verified Session pooler. A read-only audit confirmed all 13 application tables, row-level security, both authenticated owner-read policies, and Realtime enrollment for `public.events`. Synthetic accounts and seed data are separate from this migration.
+
+Seeded 15 synthetic marketplace versions after approval. The Supabase-only preflight passed configuration alignment, Postgres connectivity, migration level, and registry readiness. Added a two-account smoke test using the same Supabase JavaScript SDK as the UI. It checks actual owner and cross-owner reads through FastAPI, the Data API, Realtime, and event catch-up after a saved sequence. The live smoke test awaits the two confirmed test accounts.
+
+Ran the approved smoke test with two confirmed hosted users. Sign-in and cross-owner isolation passed through FastAPI and the Data API. The initial 10-second Realtime observation received one of two owner events. Added a longer bounded observation and a way to reuse the same drafts. The rerun delivered both expected owner events, observed no cross-owner event, and confirmed that the event-sequence catch-up returned both owners' new events.

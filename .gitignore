@@ -4,13 +4,18 @@
 __pycache__/
 .pytest_cache/
 .agenthive/
+.codex/
+/auth.json
+/codex-auth.json
 node_modules/
 .next/
 *.tsbuildinfo
 frontend/.env.local
+/frontend/.supabase-smoke.env
 docs/*
 !docs/agenthive-system-architecture.excalidraw
 !docs/agenthive-user-flow.excalidraw
 !docs/setup.md
 !docs/AI_LOG.md
+!docs/TASKS.md
 

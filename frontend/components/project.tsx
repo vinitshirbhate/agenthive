@@ -8,8 +8,9 @@ import { ArrowLeft, ArrowRight, ArrowUpRight, Check, CircleStop, Download, FileC
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Field, FieldLabel } from "@/components/ui/field";
-import { active, api, Decision, LogEvent, post, Project, response, roles, statuses, supabase } from "@/lib/hive";
+import { active, api, Decision, LogEvent, post, Project, response, roles, statuses, supabase, WebPlan } from "@/lib/hive";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ErrorNotice, EvidenceSheet, Status } from "./feedback";
 
@@ -175,16 +176,31 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
         {[["team","Recruitment"],["workspace","Workspace"],["review","Review"],["delivery","Delivery"]].map(([route,label])=>
           <Link href={`${path}/${route}`} aria-current={section===route?"page":undefined} key={route}>{label}</Link>)}
       </nav>}
-      {section==="brief" && <BriefForm brief={project.brief} categories={project.spec.categories?.join(", ")} busy={busy}
-        onSubmit={categories=>command("plan",{categories},"plan")}/>}
+      {section==="brief" && (project.spec.web_plan || (project.web_planning_enabled && !project.workflow_recorded) ?
+        <section className="panel padded plan"><h2>Project brief</h2>
+          <form className="plan-form" onSubmit={event=>{
+            event.preventDefault();
+            const brief=String(new FormData(event.currentTarget).get("brief"));
+            void command("web-plan",{brief,revision:project.revision},"plan");
+          }}>
+            <Field><FieldLabel htmlFor="web-brief">What should the app do?</FieldLabel>
+              <Textarea id="web-brief" name="brief" defaultValue={project.brief} minLength={8} maxLength={800} required/>
+            </Field>
+            <Button type="submit" disabled={busy || !project.web_planning_enabled}>{busy ? "Generating plan…" : "Generate plan"}</Button>
+          </form>
+        </section> : <BriefForm brief={project.brief} categories={project.spec.categories?.join(", ")} busy={busy}
+        onSubmit={categories=>command("plan",{categories},"plan")}/>)}
       {section==="plan" && <section className="panel padded plan">
-        <h2>Confirm the plan</h2>
-        {project.spec.supported ? <>
+        <h2>{project.spec.web_plan ? "Review project plan" : "Confirm the plan"}</h2>
+        {project.spec.web_plan ? <WebPlanReview plan={project.spec.web_plan} path={path}
+          approved={project.spec.approved_revision===project.revision} busy={busy}
+          approve={()=>void command("web-plan/approve",{revision:project.revision})}/> : project.spec.supported ? <>
           <dl className="facts"><div><dt>Currency</dt><dd>{project.spec.currency}</dd></div><div><dt>Users</dt><dd>{project.spec.users}</dd></div>
             <div><dt>Storage</dt><dd>{project.spec.storage}</dd></div><div><dt>Example categories</dt><dd>{project.spec.categories?.join(", ")}</dd></div></dl>
           <Workflow project={project} events={events} compare={compare} file={openArtifact} inspect={inspect} preview/><h3>Acceptance checks</h3><ul className="check-list">{project.spec.acceptance?.map(check=><li key={check}><Check size={16}/>{check}</li>)}</ul>
           <div className="toolbar"><Link className="text-link" href={`${path}/brief`}>Edit assumptions</Link>
-            <Button disabled={busy || project.status!=="planning"} onClick={()=>void command("start",{revision:project.revision},"team?follow=1")}>Start recruitment<ArrowRight data-icon="inline-end"/></Button></div>
+            {project.execution_enabled===false ? <p className="muted">Project builds are disabled in this workspace.</p> :
+              <Button disabled={busy || project.status!=="planning"} onClick={()=>void command("start",{revision:project.revision},"team?follow=1")}>Start recruitment<ArrowRight data-icon="inline-end"/></Button>}</div>
         </> : <>
           <p>Execution supports expense trackers with monthly category totals. Use these steps to scope your brief.</p>
           <ul className="check-list">{project.spec.acceptance?.map(check=><li key={check}><ArrowRight size={16}/>{check}</li>)}</ul>
@@ -228,6 +244,30 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
     </>}
     {drawer && <EvidenceSheet title={drawer.title} close={close}>{drawer.body}</EvidenceSheet>}
   </main>;
+}
+
+function WebPlanReview({plan,path,approved,busy,approve}:{plan:WebPlan;path:string;approved:boolean;busy:boolean;approve:()=>void}) {
+  const taskNames=new Map(plan.tasks.map(task=>[task.id,task.title]));
+  return <div className="evidence-stack">
+    <h3>{plan.title}</h3><p>{plan.deliverable}</p>
+    {plan.reason ? <ErrorNotice message={plan.reason}/> : <>
+      <p className="muted">Web project execution is pending. You can review and revise this plan.</p>
+      <ol className="check-list">{plan.tasks.map(task=><li key={task.id}>
+        <div className="evidence-stack">
+          <h4>{task.title}</h4>
+          <p>{task.outcome}</p>
+          <p className="muted">{roles[task.role]} · {task.skills.join(", ")}</p>
+          <p>{task.depends_on.length ? `After ${task.depends_on.map(id=>taskNames.get(id)).join(", ")}` : "Can start immediately"}</p>
+          <ul className="plain-list" aria-label="Acceptance checks">{task.checks.map((check,index)=><li key={index}>{check}</li>)}</ul>
+        </div>
+      </li>)}</ol>
+    </>}
+    <div className="toolbar">
+      <Link className="text-link" href={`${path}/brief`}>Edit brief</Link>
+      {!plan.reason && (approved ? <Badge>Plan approved</Badge> :
+        <Button disabled={busy} onClick={approve}>Approve plan</Button>)}
+    </div>
+  </div>;
 }
 
 function BriefForm({brief,categories,busy,onSubmit}:{brief:string;categories?:string;busy:boolean;onSubmit:(value:string)=>void}) {

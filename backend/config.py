@@ -24,8 +24,10 @@ EXECUTION_PROVIDER = os.getenv(
 )
 UPSTASH_BOX_API_KEY = os.getenv("UPSTASH_BOX_API_KEY", "")
 
-if EXECUTION_PROVIDER not in {"structured", "upstash"}:
+if EXECUTION_PROVIDER not in {"disabled", "structured", "upstash"}:
     raise RuntimeError("Unknown execution provider")
+if EXECUTION_PROVIDER == "disabled" and SUPABASE_URL and not os.getenv("DATABASE_URL"):
+    raise RuntimeError("Configure DATABASE_URL before starting the Supabase workspace")
 if EXECUTION_PROVIDER == "upstash" and not UPSTASH_BOX_API_KEY:
     raise RuntimeError("Configure UPSTASH_BOX_API_KEY for Upstash execution")
 if EXECUTION_PROVIDER == "structured" and not (LAB_MODE and DATABASE_URL.startswith("sqlite")):
@@ -40,5 +42,7 @@ if LOCAL_AUTH and (not LAB_MODE or not DATABASE_URL.startswith("sqlite")):
 # Optional local headless coding pilot. Docker access belongs to the separate broker.
 CODEX_PILOT = os.getenv("ENABLE_CODEX_PILOT", "false").lower() == "true"
 CODEX_MODEL = os.getenv("CODEX_OLLAMA_MODEL", "qwen3:8b")
-if CODEX_PILOT and not (LAB_MODE and LOCAL_AUTH and DATABASE_URL.startswith("sqlite")):
+if CODEX_PILOT and not (
+    LAB_MODE and LOCAL_AUTH and DATABASE_URL.startswith("sqlite") and EXECUTION_PROVIDER != "disabled"
+):
     raise RuntimeError("The Codex pilot requires the local SQLite test lab")

@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import httpx
 from .config import DATA, LAB_MODE, LOCAL_AUTH
-from .db import Assignment, engine, transaction
+from .db import Assignment, Project, engine, transaction
 from .main import app
 from .policy import Candidate, REQUIRED, TOOLS, rank, reputation
 from .seed import seed
@@ -68,6 +68,23 @@ class CodingBrokerTests(unittest.IsolatedAsyncioTestCase):
                 await attempt.execute()
 
 
+class WebPlannerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retries_invalid_dependency_and_sorts_valid_graph(self):
+        from unittest.mock import AsyncMock, patch
+        from .web_plan import generate_web_plan
+
+        task = dict(title="Build", outcome="Working site", role="frontend", skills=["html"], checks=["Site renders"])
+        first = dict(task, id="t1", depends_on=[])
+        second = dict(task, id="t2", depends_on=["t1"])
+        plan = dict(title="Site", deliverable="Static site", runtime="static", reason=None)
+        malformed = dict(plan, tasks=[first, dict(second, depends_on=["missing"])])
+        corrected = dict(plan, tasks=[second, first])
+        with patch("backend.web_plan.request_model_json", new=AsyncMock(side_effect=[malformed, corrected])) as model:
+            result = await generate_web_plan("Build a synthetic static website")
+            self.assertEqual([task.id for task in result.tasks], ["t1", "t2"])
+            self.assertEqual(model.await_count, 2)
+
+
 @unittest.skipUnless(LOCAL_AUTH and LAB_MODE, "Requires the isolated local lab")
 class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -91,6 +108,53 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/api/v1" + path)
         self.assertTrue(response.is_success, response.text)
         return response.json()
+
+    async def test_web_plan_revision_and_retry(self):
+        from unittest.mock import AsyncMock, patch
+        from .web_plan import WebPlan
+
+        brief = "Build a static portfolio gallery with project details"
+        project = await self.post("/projects", {"brief": brief})
+        path = f"/projects/{project['id']}"
+        plan = WebPlan(title="Gallery", deliverable="Browsable project gallery", runtime="static", reason=None,
+                       tasks=[dict(id="gallery", title="Build the gallery", outcome="Each project appears in a grid",
+                                   role="frontend", skills=["responsive-layout"], depends_on=[],
+                                   checks=["Selecting a card opens its project details"])])
+        with patch("backend.main.MODEL_PROVIDER", "ollama"), patch(
+                "backend.main.generate_web_plan", new=AsyncMock(return_value=plan)) as generate:
+            body = {"brief": brief, "revision": project["revision"]}
+            key = str(uuid4())
+            result = await self.post(path + "/web-plan", body, key)
+            self.assertEqual(await self.post(path + "/web-plan", body, key), result)
+            await self.post(path + "/web-plan", body, expected=409)
+            generate.assert_awaited_once_with(brief)
+            saved = await self.get(path)
+            self.assertEqual(saved["spec"]["web_plan"], plan.model_dump())
+            approved = await self.post(path + "/web-plan/approve", {"revision": result["revision"]})
+            self.assertEqual(approved["spec"]["approved_revision"], result["revision"])
+            edited = await self.post(path + "/web-plan", {"brief": brief + " and captions", "revision": result["revision"]})
+            self.assertNotIn("approved_revision", edited["spec"])
+            await self.post(path + "/web-plan/approve", {"revision": result["revision"]}, expected=409)
+            response = await self.post(path + "/start", {"revision": edited["revision"]}, expected=409)
+            self.assertEqual(response["code"], "web_execution_unavailable")
+            generate.return_value = WebPlan(title="Native app", deliverable="An iOS app", runtime="unsupported",
+                                            reason="Native iOS builds are unavailable", tasks=[])
+            unsupported = await self.post(path + "/web-plan", {"brief": "Build a native SwiftUI app",
+                                                                 "revision": edited["revision"]})
+            response = await self.post(path + "/start", {"revision": unsupported["revision"]}, expected=422)
+            self.assertEqual(response["code"], "unsupported_brief")
+
+    async def test_disabled_execution_keeps_project_readable(self):
+        from unittest.mock import patch
+
+        project = await self.post("/projects", {"brief": "Track expenses in a synthetic workspace"})
+        path = f"/projects/{project['id']}"
+        with patch("backend.main.EXECUTION_PROVIDER", "disabled"), patch("backend.main.adapter.start") as dispatch:
+            plan = await self.post(path + "/plan", {})
+            self.assertFalse((await self.get(path))["execution_enabled"])
+            reply = await self.post(path + "/start", {"revision": plan["revision"]}, expected=503)
+            self.assertEqual(reply["code"], "execution_disabled")
+            dispatch.assert_not_called()
 
     async def start(self):
         key = str(uuid4())
@@ -140,6 +204,16 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                                       json={"payload": payload, "envelope": envelope})
         self.assertEqual(late.json()["code"], "lease_revoked")
         target = DATA / "projects" / project["id"] / "project.bundle"
+        with transaction(write=True) as db:
+            historical = db.get(Project, project["id"])
+            historical.spec = {key: value for key, value in historical.spec.items() if key != "workflow"}
+        historical = await self.get(path)
+        self.assertFalse(historical["workflow_recorded"])
+        self.assertEqual(historical["workflow"], row["workflow"])
+        self.assertEqual(historical["artifacts"], row["artifacts"])
+        export = await self.client.get("/api/v1" + path + "/export")
+        self.assertEqual(export.status_code, 200)
+        self.assertEqual(export.content, target.read_bytes())
         destination = target.parent / f"clone-{uuid4().hex}"
         subprocess.run(["git", "clone", str(target), str(destination)], check=True, capture_output=True)
         subprocess.run([sys.executable, str(destination / "test_cases.py")], check=True, capture_output=True)

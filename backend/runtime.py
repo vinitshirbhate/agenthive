@@ -24,9 +24,39 @@ SHARED = (
 
 
 async def verify_revision(config):
+    if EXECUTION_PROVIDER == "disabled":
+        raise RuntimeError("Project verification is disabled in this workspace")
     if EXECUTION_PROVIDER == "upstash":
         return await verify_in_upstash(config)
     return await asyncio.to_thread(verify, config)
+
+
+async def request_model_json(messages, schema, *, budget):
+    headers = {"Authorization": f"Bearer {MODEL_API_KEY}"} if MODEL_API_KEY else {}
+    if MODEL_PROVIDER == "ollama":
+        route = "/api/chat"
+        request = {"model": MODEL_NAME, "messages": messages, "format": schema,
+                   "stream": False, "think": False, "options": {"temperature": 0, "num_predict": budget}}
+    else:
+        route = "/chat/completions"
+        request = {"model": MODEL_NAME, "messages": messages,
+                   "response_format": {"type": "json_object"}, "max_tokens": budget}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(MODEL_TIMEOUT), follow_redirects=False) as client:
+        for attempt in range(2):
+            try:
+                response = await client.post(MODEL_BASE_URL.rstrip("/") + route, headers=headers, json=request)
+                if response.status_code >= 500 and attempt == 0:
+                    continue
+                response.raise_for_status()
+                data = response.json()
+                content = (data["message"] if MODEL_PROVIDER == "ollama" else data["choices"][0]["message"])["content"]
+                result = json.loads(content)
+                if not isinstance(result, dict):
+                    raise ValueError("Expected a JSON object")
+                return result
+            except httpx.TransportError:
+                if attempt == 1:
+                    raise
 
 
 class WorkerSession:
@@ -41,32 +71,9 @@ class WorkerSession:
 
     async def ask(self, prompt, schema, *, budget=420):
         self.messages.append({"role": "user", "content": json.dumps({"task": prompt, "json_schema": schema})})
-        headers = {"Authorization": f"Bearer {MODEL_API_KEY}"} if MODEL_API_KEY else {}
-        if MODEL_PROVIDER == "ollama":
-            route = "/api/chat"
-            request = {"model": MODEL_NAME, "messages": self.messages, "format": schema,
-                       "stream": False, "think": False, "options": {"temperature": 0, "num_predict": budget}}
-        else:
-            route = "/chat/completions"
-            request = {"model": MODEL_NAME, "messages": self.messages,
-                       "response_format": {"type": "json_object"}, "max_tokens": budget}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(MODEL_TIMEOUT), follow_redirects=False) as client:
-            for attempt in range(2):
-                try:
-                    response = await client.post(MODEL_BASE_URL.rstrip("/") + route, headers=headers, json=request)
-                    if response.status_code >= 500 and attempt == 0:
-                        continue
-                    response.raise_for_status()
-                    data = response.json()
-                    content = (data["message"] if MODEL_PROVIDER == "ollama" else data["choices"][0]["message"])["content"]
-                    result = json.loads(content)
-                    if not isinstance(result, dict):
-                        raise ValueError("Expected a JSON object")
-                    self.messages.append({"role": "assistant", "content": content})
-                    return result
-                except httpx.TransportError:
-                    if attempt == 1:
-                        raise
+        result = await request_model_json(self.messages, schema, budget=budget)
+        self.messages.append({"role": "assistant", "content": json.dumps(result)})
+        return result
 
     async def recruitment_request(self):
         if self.mode == "replay":
