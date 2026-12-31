@@ -34,9 +34,11 @@ if EXECUTION_PROVIDER == "upstash" and not UPSTASH_BOX_API_KEY:
     raise RuntimeError("Configure UPSTASH_BOX_API_KEY for Upstash execution")
 if EXECUTION_PROVIDER == "structured" and not (LAB_MODE and DATABASE_URL.startswith("sqlite")):
     raise RuntimeError("Structured execution is restricted to the local SQLite lab")
-if MODEL_PROVIDER not in {"replay", "ollama", "openai-compatible"}:
+if MODEL_PROVIDER not in {"replay", "ollama", "openai-compatible", "local-codex"}:
     raise RuntimeError("Unknown model provider")
-if MODEL_PROVIDER != "replay" and not (MODEL_BASE_URL and MODEL_NAME):
+if MODEL_PROVIDER == "local-codex" and not LOCAL_WEB_BUILD:
+    raise RuntimeError("Local Codex planning requires the opt-in single-user Docker build configuration")
+if MODEL_PROVIDER in {"ollama", "openai-compatible"} and not (MODEL_BASE_URL and MODEL_NAME):
     raise RuntimeError("Configure MODEL_BASE_URL and MODEL_NAME for live execution")
 if LOCAL_AUTH and (not LAB_MODE or not DATABASE_URL.startswith("sqlite")):
     raise RuntimeError("Local test authentication requires a local SQLite lab")

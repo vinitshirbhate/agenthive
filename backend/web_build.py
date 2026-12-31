@@ -86,15 +86,18 @@ def sandbox_command(command, directory="."):
     return ("bash", "-c",
             'export PATH="$PWD/.agenthive-tools/bin:$PATH" PORT=8080 NEXT_TELEMETRY_DISABLED=1; '
             'export npm_config_manage_package_manager_versions=false; '
+            'export YARN_IGNORE_PATH=1 YARN_ENABLE_SCRIPTS=false YARN_NODE_LINKER=node-modules; '
+            'export YARN_NPM_REGISTRY_SERVER=https://registry.npmjs.org YARN_ENABLE_TELEMETRY=false; '
             'cd -- "$1" || exit; shift; exec "$@"',
             "agenthive", directory, *command)
 
 
 async def prepare_toolchain(sandbox, profile):
-    if profile.toolchain == "node-pnpm":
-        result = await sandbox.execute(("python3", "-I", "-c", BOOTSTRAP), timeout=120)
+    if profile.toolchain in {"node-pnpm", "node-yarn"}:
+        manager = profile.toolchain.removeprefix("node-")
+        result = await sandbox.execute(("python3", "-I", "-c", BOOTSTRAP, manager), timeout=120)
         if result.exit_code:
-            raise SandboxError("Could not set up the pinned Node.js and pnpm toolchain in Docker Sandboxes")
+            raise SandboxError(f"Could not set up the pinned Node.js and {manager} toolchain in Docker Sandboxes")
 
 
 async def build_web_source(brief, plan, revision, mark_stage):

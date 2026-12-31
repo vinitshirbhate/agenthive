@@ -1,5 +1,13 @@
 # AgentHive implementation plan
 
+## User-owned Codex and general-purpose execution
+
+- [ ] **Local Codex connection.** The single-user lab prompts on the first Codex action and opens Docker's browser sign-in flow. The opt-in `local-codex` model provider uses the same host-managed account for planning. Verify first-time sign-in and resume in a browser with a dedicated test account.
+- [ ] **Automatic environments.** Vue and other JavaScript or TypeScript projects can select an included Yarn web or CLI profile. Finish multi-component resolution, other package ecosystems, project-scoped installer approval, and source-only fallback.
+- [ ] **Durable runs and parallel swarm.** Add restart-safe jobs and leases, task-specific marketplace recruitment, isolated sessions, persisted handoffs, revision assembly, and an inspectable workspace.
+- [ ] **Verification and delivery.** Add functional acceptance tests, scoped repair, private previews, revision comparison and rollback. Keep export bound to the source digest.
+- [ ] **Agent makers and hosting.** Publish tested agent versions using the managed runtime, add approved test integrations, then verify Upstash and approved hosted per-user ChatGPT authorization before enabling hosted execution. Pricing and billing are deferred.
+
 ## Product roadmap — hosted AgentHive and extensible project builds
 
 AgentHive should run as a deployed service that takes an original brief through planning, isolated builds, verification, preview, and source export. The Python source draft is an early implementation path. The production architecture must support additional stacks through runtime profiles rather than adding a new planner branch for every kind of app.
@@ -37,7 +45,7 @@ Run Next.js and FastAPI locally. Use pnpm for the frontend. Keep cloud execution
 - [ ] **M7.1 — Diagnose configuration.** Add a read-only preflight for frontend/backend project alignment, migrations, registry readiness, and provider settings. Run it once with missing configuration and once with valid test settings. Verify it names missing inputs without printing secrets or creating Boxes.
   **Implemented.** The missing-configuration run reported absent settings without secret values. The valid-profile run awaits the dedicated test settings.
 - [x] **M7.2 — Prove Supabase sign-in and privacy.** Live-verified with Alembic revision `001` and 15 synthetic marketplace versions. Two confirmed users signed in against hosted Supabase while FastAPI ran with local test sign-in, lab mode, and execution disabled. FastAPI and the Data API blocked cross-owner reads, Realtime delivered both owners’ events without delivering A’s event to B, and sequence catch-up recovered the emitted events. Evidence: `frontend/scripts/supabase-smoke.mjs`, synthetic drafts `0d34adfc-0062-4de1-a4ae-1554cfc29e2d` and `d47c40db-26db-4e7d-af83-097e6dfe5104`. The first Realtime attempt received one of two expected events. The rerun on the same drafts with a longer observation window passed.
-- [ ] **M7.3 — Prove headless Codex sign-in.** Bootstrap a trusted coordinator Box from a dedicated test account’s auth file outside the repository. Keep one refreshable remote copy. Verify an actual bounded Codex turn succeeds, then repeat after pausing and resuming the coordinator.
+- [ ] **M7.3 — Prove hosted Codex sign-in.** Obtain access to the supported hosted ChatGPT integration. Verify a bounded Codex turn for a dedicated test account and confirm isolation between two users. See the local connection milestone above for the Docker OAuth path.
 
 Backend settings are `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, and `UPSTASH_BOX_API_KEY`. Use `SANDBOX_PROVIDER=docker-sbx` for local sandbox verification and `SANDBOX_PROVIDER=upstash` for hosted sandbox verification. The browser receives `NEXT_PUBLIC_API_BASE_URL`, `NEXT_PUBLIC_SUPABASE_URL`, and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`. Keep provider credentials outside prompts, workspace files, snapshots, logs, and exports.
 

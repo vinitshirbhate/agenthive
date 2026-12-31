@@ -17,6 +17,7 @@ import { ErrorNotice, EvidenceSheet, Status } from "./feedback";
 import { EventEvidence, eventSummary, Facts, Technical, Workflow } from "./swarm";
 
 const channels = {team:"Team",builds:"Builds",checks:"Checks"};
+type CodexState = "disconnected" | "configured" | "connecting" | "unavailable" | "failed";
 const eventNames:Record<string,string> = {
   "project.created":"Draft created", "plan.prepared":"Plan prepared", "recruitment.started":"Recruitment started",
   "decision.recorded":"Candidate comparison recorded", "agent.invited":"Invitation sent", "agent.joined":"Agent joined",
@@ -65,6 +66,7 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
   const [error,setError] = useState("");
   const [offline,setOffline] = useState(false);
   const [busy,setBusy] = useState(false);
+  const [codex,setCodex] = useState<CodexState>();
   const [drawer,setDrawer] = useState<{title:string;body:ReactNode}>();
   const [viewed,setViewed] = useState(0);
   const opener = useRef<HTMLElement|null>(null);
@@ -115,10 +117,41 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
     setDrawer(undefined);
     requestAnimationFrame(()=>opener.current?.focus());
   }
+  useEffect(()=>{
+    if (codex!=="connecting") return;
+    let active=true;
+    let timer:number;
+    const poll=async ()=>{
+      try {
+        const status=await api<{codex:CodexState}>("/ai/connections",token);
+        if (!active) return;
+        if (status.codex==="connecting") timer=window.setTimeout(poll,1800);
+        else setCodex(status.codex);
+      } catch {
+        if (active) setCodex("unavailable");
+      }
+    };
+    timer=window.setTimeout(poll,1800);
+    return ()=>{active=false;window.clearTimeout(timer);};
+  },[codex,token]);
+
+  async function connectCodex() {
+    setError("");
+    try {
+      const status=await api<{codex:CodexState}>("/ai/connections/openai/connect",token,post());
+      setCodex(status.codex);
+    } catch (error) {setError((error as Error).message);}
+  }
+
   async function command(name:string,body:unknown={},destination?:string) {
     if (busy) return false;
     setBusy(true);setError("");
     try {
+      if (name==="web-build" || (project?.local_codex_planning && ["web-plan","web-source","start"].includes(name))) {
+        const status=await api<{codex:CodexState}>("/ai/connections",token);
+        setCodex(status.codex);
+        if (status.codex!=="configured") return false;
+      }
       await api(`${path}/${name}`,token,post(body));
       await refresh();
       if (destination) router.push(`${path}/${destination}`);
@@ -199,6 +232,17 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
         {[["team","Recruitment"],["workspace","Workspace"],["review","Review"],["delivery","Delivery"]].map(([route,label])=>
           <Link href={`${path}/${route}`} aria-current={section===route?"page":undefined} key={route}>{label}</Link>)}
       </nav>}
+      {codex && (section==="brief" || section==="plan") && <section className="panel padded evidence-stack" aria-live="polite">
+        <h2>{codex==="configured" ? "Local Codex configured" : "Connect local Codex"}</h2>
+        <p>{{
+          configured:"You can plan or build using the Codex credential in Docker Sandboxes on this computer.",
+          disconnected:"Sign in with your own ChatGPT account to use Codex on this computer.",
+          connecting:"Finish signing in in the browser opened by Docker Sandboxes.",
+          unavailable:"Start Docker Sandboxes and make sure its sbx command is available to the local API.",
+          failed:"Sign-in did not finish. Try again or run sbx secret set openai --oauth in your local terminal.",
+        }[codex]}</p>
+        {codex!=="configured" && codex!=="connecting" && <Button variant="outline" onClick={()=>void connectCodex()}>Sign in with ChatGPT</Button>}
+      </section>}
       {section==="brief" && (project.spec.web_plan || (project.web_planning_enabled && !project.workflow_recorded) ?
         <section className="panel padded plan"><h2>Project brief</h2>
           <form className="plan-form" onSubmit={event=>{

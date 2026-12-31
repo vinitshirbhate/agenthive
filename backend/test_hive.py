@@ -41,6 +41,35 @@ class PolicyTests(unittest.TestCase):
 
 
 class SandboxProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_codex_connection_starts_one_browser_flow(self):
+        from unittest.mock import patch
+        from .local_codex import LocalCodexConnection
+
+        connection = LocalCodexConnection()
+        completion = asyncio.Event()
+        configured = False
+        launches = 0
+
+        async def sbx(*args, **kwargs):
+            nonlocal configured, launches
+            if args[:2] == ("secret", "ls"):
+                return "openai" if configured else ""
+            self.assertEqual(args, ("secret", "set", "openai", "--oauth"))
+            launches += 1
+            await completion.wait()
+            configured = True
+            return ""
+
+        with patch("backend.local_codex.sbx_checked", side_effect=sbx):
+            self.assertEqual(await connection.status(), "disconnected")
+            self.assertEqual(await asyncio.gather(connection.connect(), connection.connect()),
+                             ["connecting", "connecting"])
+            self.assertEqual(await connection.status(), "connecting")
+            completion.set()
+            await connection.sign_in
+            self.assertEqual(await connection.status(), "configured")
+        self.assertEqual(launches, 1)
+
     async def test_node_build_requires_lockfile_and_builds_with_network_disabled(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock, patch
@@ -223,6 +252,17 @@ class WebPlannerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WebSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_yarn_profile_requires_and_preserves_yarn_lock(self):
+        from .web_source import SourceDraft
+
+        plan = {"runtime": "node-yarn-web", "tasks": [{"id": "frontend"}]}
+        manifest = dict(path="package.json", task_id="frontend", content='{"name":"fixture"}')
+        lock = dict(path="yarn.lock", task_id="frontend", content="__metadata:\n  version: 8\n")
+        with self.assertRaisesRegex(ValueError, "missing required files"):
+            SourceDraft(files=[manifest]).revision(plan, 1)
+        record = SourceDraft(files=[manifest, lock]).revision(plan, 1)
+        self.assertEqual(record["files"][1]["content"], lock["content"])
+
     async def test_source_revision_rejects_unsafe_and_unattributed_files(self):
         from .web_source import SourceDraft
 
@@ -238,6 +278,20 @@ class WebSourceTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(LOCAL_AUTH and LAB_MODE, "Requires the isolated local lab")
 class WorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_codex_connection_is_hidden_from_other_accounts(self):
+        from unittest.mock import AsyncMock, patch
+
+        with patch("backend.main.LOCAL_WEB_BUILD", True), \
+                patch("backend.main.local_codex.status", new=AsyncMock(return_value="configured")) as status:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                for token, expected in (("agenthive-local-test", 200), ("agenthive-local-isolation-test", 404)):
+                    response = await client.get("/api/v1/ai/connections", headers={"Authorization": "Bearer " + token})
+                    self.assertEqual(response.status_code, expected)
+                response = await client.post("/api/v1/ai/connections/openai/connect",
+                                             headers={"Authorization": "Bearer agenthive-local-isolation-test"})
+                self.assertEqual(response.status_code, 404)
+            status.assert_awaited_once()
+
     async def test_approved_web_source_is_saved_and_owner_scoped(self):
         from unittest.mock import AsyncMock, patch
         from .web_plan import WebPlan

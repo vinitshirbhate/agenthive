@@ -23,7 +23,7 @@ class BuildProfile(BaseModel):
     entry: SourceName
     required_files: tuple[SourceName, ...] = Field(default=(), max_length=12)
     extensions: frozenset[Annotated[str, StringConstraints(pattern=r"^\.[a-z0-9]{1,12}$")]] = Field(min_length=1)
-    toolchain: Literal["system", "node-pnpm"] = "system"
+    toolchain: Literal["system", "node-pnpm", "node-yarn"] = "system"
     kit: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}$")] | None = None
     registries: tuple[RegistryHost, ...] = Field(default=(), max_length=8)
     install: tuple[Argument, ...] = Field(default=(), max_length=20)
@@ -33,7 +33,7 @@ class BuildProfile(BaseModel):
 
     @model_validator(mode="after")
     def validate_toolchain(self):
-        if self.toolchain == "node-pnpm" and "registry.npmjs.org" not in self.registries:
+        if self.toolchain in {"node-pnpm", "node-yarn"} and "registry.npmjs.org" not in self.registries:
             raise ValueError("The Node toolchain requires the npm registry")
         return self
 
@@ -72,6 +72,27 @@ NODE_CLI = NODE.model_copy(update={
     ),
     "health": None,
 })
+
+
+def yarn_profile(profile: BuildProfile) -> BuildProfile:
+    description = (
+        profile.description.replace("and pnpm ", "and Yarn ")
+        .replace("pnpm-lock.yaml generated with pnpm 10.15.0", "yarn.lock generated with Yarn 4.9.4")
+    )
+    if profile.health:
+        description += " Bind to an IPv4 address. For Vite use vite preview --host 0.0.0.0 --port 8080."
+    return BuildProfile.model_validate({
+        **profile.model_dump(),
+        "description": description,
+        "required_files": ("yarn.lock",),
+        "extensions": profile.extensions | {".lock"},
+        "toolchain": "node-yarn",
+        "install": ("yarn", "install", "--immutable", "--mode=skip-build"),
+        "build": ("yarn", "run", "build"),
+        "start": ("yarn", "run", "start"),
+    })
+
+
 PYTHON_CLI = PYTHON.model_copy(update={
     "description": "Python standard-library command-line project. Running app.py without arguments "
                    "must run a bounded synthetic example and exit successfully.",
@@ -80,6 +101,7 @@ PYTHON_CLI = PYTHON.model_copy(update={
 BUILD_PROFILES = {
     "static": STATIC, "python-web": PYTHON, "python-cli": PYTHON_CLI,
     "node-web": NODE, "node-cli": NODE_CLI, "nextjs": NODE, "react": NODE,
+    "node-yarn-web": yarn_profile(NODE), "node-yarn-cli": yarn_profile(NODE_CLI),
 }
 
 

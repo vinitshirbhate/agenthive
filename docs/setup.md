@@ -97,7 +97,9 @@ AgentHive uses one execution interface for Docker Sandboxes on the laptop and Up
 
 ### Single-agent local web builds
 
-Use the local SQLite lab with `LOCAL_TEST_AUTH=true`. Sign in to Docker with `sbx login` and set up the Codex credential on the host with `sbx secret set openai --oauth`. Disable SSH agent forwarding as described above. Run the sandbox smoke check before enabling `ENABLE_LOCAL_WEB_BUILD=true` and restarting FastAPI.
+Use the local SQLite lab with `LOCAL_TEST_AUTH=true` and run FastAPI on loopback. Sign in to Docker with `sbx login` and disable SSH agent forwarding as described above. Run the sandbox smoke check before enabling `ENABLE_LOCAL_WEB_BUILD=true` and restarting FastAPI. Set `MODEL_PROVIDER=local-codex` if you want your own Codex connection to power planning as well. A configured Ollama provider can still handle planning.
+
+If Docker lacks an OpenAI credential, the project prompts you to **Sign in with ChatGPT** when you first request a Codex action. Finish the authorization in the browser Docker opens on your computer, then repeat the project action. If the browser flow fails to open, run `sbx secret set openai --oauth` in your local terminal. This uses the Docker credential store for your OS account. To remove the global OpenAI credential from that store, use `sbx secret rm openai` in your terminal. That affects other local Docker Sandboxes using the same credential. Hosted per-user authorization is a separate milestone.
 
 Generate and approve a plan with an available build profile. Choose **Build with local Codex** on the plan screen. Keep the request open while the build runs. Codex edits a mountless workspace. A separate sandbox receives the submitted files and checks the entry point. The plan then offers **Inspect files** and **Download Git bundle** for that source digest. A failed check leaves any previous saved source in place.
 
@@ -106,6 +108,8 @@ The sandbox checks for a nonempty HTTP 200 response or a successful command exit
 ### Build profiles for agent makers
 
 Describe your application or agent and name the framework in the brief. Pick a build profile on that screen or let the planner choose from the available catalog. The `node-web` and `node-cli` profiles share pinned Node.js 22.22.0 and pnpm 10.15.0 in Linux x64 sandboxes. For HTTP projects, define `build` and `start` scripts, commit a generated `pnpm-lock.yaml`, and serve port 8080. For CLI projects, let `start` demonstrate the agent with a bounded synthetic example and exit. In a clean sandbox, AgentHive installs the frozen lockfile with dependency lifecycle scripts disabled, turns off outbound networking, then builds and checks the result. The API exposes available profiles at `GET /api/v1/build-profiles`.
+
+For a generated Vue or other Node application using Yarn, choose `node-yarn-web` or `node-yarn-cli`. These profiles provision Yarn 4.9.4 alongside Node, use `yarn.lock`, and install with `--immutable --mode=skip-build`. Use a production build and start script for web apps. AgentHive's own frontend continues to use pnpm.
 
 To enable another language on a self-hosted AgentHive instance, point `AGENTHIVE_BUILD_PROFILES` at a JSON catalog on the API host and restart FastAPI. Each entry declares a description, required source files, permitted extensions, and commands. Supply a compatible Docker Sandboxes tool mixin pinned to an OCI digest if the language is unavailable in the base kit. For dependency installation, list exact registry hosts in the profile's `registries` field. The commands run only in the sandbox. A null `health` checks that the start command exits successfully. An HTTP path checks the response on port 8080.
 

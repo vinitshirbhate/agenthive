@@ -106,13 +106,13 @@ class UpstashProvider:
         return UpstashSandbox(box)
 
 
-async def sbx_command(*args: str, timeout: int = 30, data: bytes = b"") -> CommandResult:
+async def sbx_command(*args: str, timeout: int = 30, data: bytes = b"", no_input: bool = True) -> CommandResult:
     executable = shutil.which("sbx")
     if executable is None:
         raise SandboxError("Install the standalone Docker Sandboxes CLI (sbx)")
     try:
         process = await asyncio.create_subprocess_exec(
-            executable, "--no-input", *args, stdin=asyncio.subprocess.PIPE,
+            executable, *(("--no-input",) if no_input else ()), *args, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
     except FileNotFoundError as error:
@@ -139,8 +139,8 @@ async def sbx_command(*args: str, timeout: int = 30, data: bytes = b"") -> Comma
     return CommandResult(process.returncode, output.decode("utf-8", errors="replace"))
 
 
-async def sbx_checked(*args: str, timeout: int = 30, data: bytes = b"") -> str:
-    result = await sbx_command(*args, timeout=timeout, data=data)
+async def sbx_checked(*args: str, timeout: int = 30, data: bytes = b"", no_input: bool = True) -> str:
+    result = await sbx_command(*args, timeout=timeout, data=data, no_input=no_input)
     if result.exit_code:
         raise SandboxError(f"Docker Sandboxes command {args[0]} failed")
     return result.stdout.strip()

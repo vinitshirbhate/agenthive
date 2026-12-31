@@ -32,6 +32,10 @@ async def verify_revision(config):
 
 
 async def request_model_json(messages, schema, *, budget):
+    if MODEL_PROVIDER == "local-codex":
+        from .local_codex import request_local_json
+
+        return await request_local_json(messages, schema)
     headers = {"Authorization": f"Bearer {MODEL_API_KEY}"} if MODEL_API_KEY else {}
     if MODEL_PROVIDER == "ollama":
         route = "/api/chat"

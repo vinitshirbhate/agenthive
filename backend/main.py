@@ -21,6 +21,7 @@ from .config import (DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_
                      SUPABASE_KEY, SUPABASE_URL)
 from .db import Agent, Artifact, Assignment, Command, Decision, Event, Incident, Project, Task, Version, transaction, uid
 from .lab import assert_exportable, run_lab
+from .local_codex import connection as local_codex
 from .runtime import adapter
 from .seed import LOCAL_OWNER
 from .services import ACTIVE, OPEN, artifact_data, emit, fail, idempotent, owned, profile, worker_action
@@ -48,6 +49,7 @@ async def lifecycle(_app):
                 assignment.expires_at = 0
             emit(db, project, "project.blocked", "team", {"reason": "The scheduler restarted and revoked the old leases"})
     yield
+    await local_codex.stop_sign_in()
     for project_id in tuple(adapter.runs):
         await adapter.cancel(project_id)
 
@@ -90,6 +92,30 @@ async def authenticate(authorization: Annotated[str | None, Header()] = None):
 
 Owner = Annotated[str, Depends(authenticate)]
 Key = Annotated[str | None, Header(alias="Idempotency-Key", max_length=100)]
+
+
+def require_local_codex_owner(owner):
+    if not LOCAL_WEB_BUILD or owner != LOCAL_OWNER:
+        fail(404, "local_codex_unavailable", "Local Codex is available only to the owner of this single-user lab.")
+
+
+def require_local_model_owner(owner):
+    if MODEL_PROVIDER == "local-codex":
+        require_local_codex_owner(owner)
+
+
+@api.get("/ai/connections")
+async def ai_connections(owner: Owner):
+    require_local_codex_owner(owner)
+    return {"codex": await local_codex.status()}
+
+
+@api.post("/ai/connections/openai/connect", status_code=202)
+async def connect_codex(owner: Owner):
+    require_local_codex_owner(owner)
+    if BUILD_LOCK.locked():
+        fail(409, "local_web_build_busy", "Wait for the current build to finish before connecting Codex.")
+    return {"codex": await local_codex.connect()}
 
 
 class Input(BaseModel):
@@ -224,8 +250,10 @@ def retrieve(project_id: UUID, owner: Owner):
         artifacts = db.scalars(select(Artifact).where(Artifact.project_id == project.id)).all()
         workflow = project.spec.get("workflow", EXPENSE_WORKFLOW if project.spec.get("supported") else [])
         return {**project_output(project), "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
-                "web_planning_enabled": MODEL_PROVIDER != "replay", "execution_enabled": EXECUTION_PROVIDER != "disabled",
-                "local_web_build_enabled": LOCAL_WEB_BUILD,
+                "web_planning_enabled": MODEL_PROVIDER != "replay" and (MODEL_PROVIDER != "local-codex" or owner == LOCAL_OWNER),
+                "execution_enabled": EXECUTION_PROVIDER != "disabled",
+                "local_web_build_enabled": LOCAL_WEB_BUILD and owner == LOCAL_OWNER,
+                "local_codex_planning": MODEL_PROVIDER == "local-codex" and owner == LOCAL_OWNER,
                 "build_profiles": list(BUILD_PROFILES), "draft_profiles": list(RUNTIMES),
                 "decisions": [{"id": row.id, "requester_id": row.requester_id, **row.snapshot} for row in decisions],
                 "team": [dict(id=row.id, role=task.role, name=agent.display_name, agent_id=agent.id, status=row.status,
@@ -265,6 +293,7 @@ def plan(project_id: UUID, body: Plan, owner: Owner, key: Key = None):
 
 @api.post("/projects/{project_id}/web-plan")
 async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Key = None):
+    require_local_model_owner(owner)
     payload = body.model_dump(exclude_none=True)
     action = f"web-plan:{project_id}"
     brief = body.brief.strip()
@@ -293,8 +322,10 @@ async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Ke
         fail(503, "planner_unavailable", "Configure a live model to generate a web project plan")
     try:
         plan = await generate_web_plan(brief, runtime=body.runtime) if body.runtime else await generate_web_plan(brief)
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, TimeoutError):
         fail(504, "planner_timeout", "The planning model took too long. Try a shorter brief or a faster model.")
+    except SandboxError as error:
+        fail(502, "codex_planner_failed", str(error))
     except (httpx.HTTPError, ValueError, TypeError, LookupError) as error:
         logger.warning("Web plan generation failed: %s", type(error).__name__)
         fail(502, "planner_failed", "The planning model could not return a valid plan. Try again.")
@@ -316,6 +347,7 @@ async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Ke
 
 @api.post("/projects/{project_id}/start", status_code=202)
 async def start(project_id: UUID, body: Start, owner: Owner, key: Key = None):
+    require_local_model_owner(owner)
     dispatch = False
     with transaction(write=True) as db:
         def schedule():
@@ -370,6 +402,8 @@ def approve_web_plan(project_id: UUID, body: Start, owner: Owner, key: Key = Non
 
 @api.post("/projects/{project_id}/web-source")
 async def draft_web_source(project_id: UUID, body: Start, owner: Owner):
+    require_local_model_owner(owner)
+
     def approved(project):
         plan = project.spec.get("web_plan")
         if project.status != "planning" or project.revision != body.revision or project.spec.get("approved_revision") != body.revision:
@@ -389,9 +423,9 @@ async def draft_web_source(project_id: UUID, body: Start, owner: Owner):
     try:
         draft = await generate_source(brief, plan)
         record = draft.revision(plan, body.revision)
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, TimeoutError):
         fail(504, "source_model_timeout", "The source model took too long. Try again.")
-    except (httpx.HTTPError, ValueError, TypeError, LookupError) as error:
+    except (httpx.HTTPError, ValueError, TypeError, LookupError, SandboxError) as error:
         logger.warning("Web source generation failed: %s", type(error).__name__)
         fail(502, "source_generation_failed", "The model did not return a valid source draft")
 
@@ -426,6 +460,7 @@ def read_web_source(project_id: UUID, owner: Owner):
 async def run_web_build(project_id: UUID, body: Start, owner: Owner):
     if not LOCAL_WEB_BUILD:
         fail(404, "local_web_build_disabled", "Local Codex builds are disabled")
+    require_local_codex_owner(owner)
     if BUILD_LOCK.locked():
         fail(409, "local_web_build_busy", "A local build is already running. Try again when it finishes.")
     async with BUILD_LOCK:
