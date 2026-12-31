@@ -2,7 +2,6 @@ import asyncio
 import json
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from uuid import uuid4
@@ -14,6 +13,7 @@ from .main import app
 from .policy import Candidate, REQUIRED, TOOLS, rank, reputation
 from .seed import seed
 from .services import worker_request
+from .verification import scratch
 
 
 class PolicyTests(unittest.TestCase):
@@ -40,32 +40,48 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(reputation([], 100), 0)
 
 
-class CodingBrokerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_candidate_and_verifier_run_apart(self):
-        from unittest.mock import patch
-        from .codex_broker import Attempt, DockerError
-        attempt = Attempt(str(uuid4()), str(uuid4()), "fixture-image")
-        commands = []
-        exit_code = b"0"
+class SandboxProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_smoke_uses_mountless_workspace_and_cleans_up(self):
+        from unittest.mock import AsyncMock, patch
+        from .sandbox_smoke import smoke
+        from .sandboxes import CommandResult
 
-        async def fake_docker(*args, **options):
-            commands.append(args)
-            if args[:2] == ("exec", "-i") and "codex" in args:
-                options["on_line"](b'{"type":"item.completed","item":{"type":"file_change"}}')
-            if args[0] == "exec" and "os.read" in str(args[-1]):
-                return b"# synthetic endpoint fixture"
-            if args[0] == "inspect":
-                return exit_code
-            return b""
+        async def command(*args, **kwargs):
+            output = ""
+            if args[0] == "settings":
+                output = "false"
+            if args[-1] == "probe.py" and "-c" not in args:
+                output = "agenthive-sandbox-ok\n"
+            return CommandResult(0, output)
 
-        with patch("backend.codex_broker.docker", side_effect=fake_docker), patch.object(attempt, "progress"):
-            result = await attempt.execute()
-            self.assertEqual(result["code"], "# synthetic endpoint fixture")
-            self.assertTrue(any(args[0] == "create" and attempt.name+"-verifier" in args for args in commands))
-            self.assertTrue(any(args[0] == "run" and attempt.name+"-app" in args for args in commands))
-            exit_code = b"1"
-            with self.assertRaisesRegex(DockerError, "verification failed"):
-                await attempt.execute()
+        with patch("backend.sandboxes.sbx_command", new=AsyncMock(side_effect=command)) as cli:
+            await smoke("docker-sbx")
+
+        settings, create, write, execute, cleanup = [call.args for call in cli.await_args_list]
+        self.assertEqual(settings, ("settings", "get", "ssh.agentForwardingEnabled"))
+        self.assertEqual(create[0], "create")
+        self.assertEqual(create[-1], "shell")
+        self.assertIn("--skills=off", create)
+        self.assertNotIn("--workspace", create)
+        name = create[create.index("--name") + 1]
+        self.assertIn(name, write)
+        self.assertIn(name, execute)
+        self.assertEqual(cleanup, ("rm", "--force", name))
+
+    async def test_local_sandbox_is_destroyed_when_probe_fails(self):
+        from unittest.mock import AsyncMock, patch
+        from .sandbox_smoke import smoke
+        from .sandboxes import CommandResult, SandboxError
+
+        async def command(*args, **kwargs):
+            if args[0] == "settings":
+                return CommandResult(0, "false")
+            return CommandResult(int(args[-1] == "probe.py" and "-c" not in args), "")
+
+        with patch("backend.sandboxes.sbx_command", new=AsyncMock(side_effect=command)) as cli:
+            with self.assertRaisesRegex(SandboxError, "expected smoke result"):
+                await smoke("docker-sbx")
+        self.assertEqual(cli.await_args.args[:2], ("rm", "--force"))
 
 
 class WebPlannerTests(unittest.IsolatedAsyncioTestCase):
@@ -86,27 +102,6 @@ class WebPlannerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WebSourceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_source_probe_uses_internal_network_and_separate_checker(self):
-        from unittest.mock import AsyncMock, patch
-        from .web_source_probe import probe
-
-        commands = []
-
-        async def capture(*args, **kwargs):
-            commands.append(args)
-            return b"0" if args[0] == "inspect" else b""
-
-        with patch("backend.web_source_probe.docker", new=AsyncMock(side_effect=capture)), \
-                patch("backend.web_source_probe.provision", new=AsyncMock(side_effect=capture)):
-            await probe({"runtime": "python-web", "files": [{"path": "app.py", "content": "print('fixture')"}]})
-        self.assertIn("--internal", commands[0])
-        containers = [cmd for cmd in commands if cmd[0] == "create"]
-        self.assertEqual(len(containers), 2)
-        self.assertTrue(all("--cap-drop" in cmd and "--read-only" in cmd and "-p" not in cmd for cmd in containers))
-        self.assertTrue(containers[0][2].endswith("-app"))
-        self.assertTrue(containers[1][2].endswith("-check"))
-        self.assertTrue(any(cmd[:3] == ("network", "ls", "-q") for cmd in commands))
-
     async def test_source_revision_rejects_unsafe_and_unattributed_files(self):
         from .web_source import SourceDraft
 
@@ -283,41 +278,10 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         subprocess.run(["git", "clone", str(target), str(destination)], check=True, capture_output=True)
         subprocess.run([sys.executable, str(destination / "test_cases.py")], check=True, capture_output=True)
 
-    async def test_coding_pilot_stop_and_verified_source(self):
-        from unittest.mock import AsyncMock, patch
-        from .coding_pilot import transition
-        from .codex_broker import Attempt, run_attempt
-
-        project, path = await self.start()
-        self.assertEqual((await self.await_terminal(path))["status"], "delivered")
-        readiness = DATA / ("test-ready-" + uuid4().hex)
-        with patch("backend.main.CODEX_PILOT", True), patch("backend.coding_pilot.HEARTBEAT", readiness):
-            await self.post(path + "/coding/start", {}, expected=503)
-            readiness.touch()
-            job = await self.post(path + "/coding/start", {}, "pilot-first")
-            self.assertEqual(await self.post(path + "/coding/start", {}, "pilot-first"), job)
-            await self.post(path + "/coding/start", {}, expected=409)
-            self.assertTrue(transition(project["id"], job["id"], {"queued"}, "running", "Test runner started."))
-            await self.post(path + "/coding/" + job["id"] + "/stop", {})
-            self.assertFalse(transition(project["id"], job["id"], {"running"}, "passed", "Late result."))
-            self.assertTrue(transition(project["id"], job["id"], {"stopping"}, "stopped", "Cleanup confirmed."))
-            next_job = await self.post(path + "/coding/start", {})
-            attempt = Attempt(project["id"], next_job["id"], "test-image")
-            self.assertTrue(transition(project["id"], next_job["id"], {"queued"}, "running", "Started."))
-            with patch.object(attempt, "execute", AsyncMock(return_value={"code": "# fixture"})), \
-                 patch.object(attempt, "cleanup", AsyncMock()) as cleanup:
-                await run_attempt(attempt)
-                cleanup.assert_awaited_once()
-            record = await self.get(path)
-            self.assertEqual(record["spec"]["coding_pilot"]["state"], "passed")
-            self.assertEqual(record["spec"]["coding_pilot"]["code"], "# fixture")
-            self.assertEqual(record["status"], "delivered")
-            readiness.unlink()
-
     async def test_upstash_verifier_uploads_fixed_harness_and_deletes_box(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
-        from .upstash_executor import REMOTE_FILES, verify_in_upstash
+        from .sandbox_verifier import REMOTE_FILES, verify_in_sandbox
 
         evidence = {
             "passed": True, "verdicts": {"backend_lead": True, "frontend": True, "qa": True},
@@ -337,25 +301,24 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 commands.append(command)
                 return SimpleNamespace(
                     exit_code=0,
-                    stdout=json.dumps(evidence) if len(commands) == 2 else "",
+                    stdout=json.dumps(evidence) if len(commands) == 3 else "",
                 )
 
         box = SimpleNamespace(files=Files(), exec=Exec(), delete=AsyncMock())
-        with tempfile.TemporaryDirectory() as temporary:
-            config = Path(temporary)
+        with scratch(DATA) as config:
             for name in ("expense-contract.v1.json", "dashboard.v1.json", "cases.v1.json"):
                 (config / name).write_text("{}", encoding="utf-8")
-            with patch("backend.upstash_executor.AsyncEphemeralBox.create", new=AsyncMock(return_value=box)) as create:
-                result = await verify_in_upstash(config)
+            with patch("backend.sandbox_verifier.UPSTASH_BOX_API_KEY", "fixture-key"), patch("backend.sandboxes.AsyncEphemeralBox.create", new=AsyncMock(return_value=box)) as create:
+                result = await verify_in_sandbox(config, "upstash")
 
         self.assertEqual(result, evidence)
         self.assertEqual(create.await_args.kwargs["runtime"], "python")
         self.assertEqual(create.await_args.kwargs["ttl"], 900)
         self.assertEqual(create.await_args.kwargs["network_policy"]["mode"], "custom")
         self.assertEqual(len(writes), len(REMOTE_FILES) + 3)
-        self.assertEqual(commands[0].split()[0:3], ["python", "-m", "pip"])
-        self.assertIn("backend.remote_verify", commands[1])
-        self.assertNotIn("UPSTASH_BOX_API_KEY", commands[1])
+        self.assertEqual(commands[1].split()[0:3], [".agenthive-venv/bin/python", "-m", "pip"])
+        self.assertIn("backend.remote_verify", commands[2])
+        self.assertNotIn("UPSTASH_BOX_API_KEY", commands[2])
         box.delete.assert_awaited_once()
 
     async def test_upstash_execution_provider_uses_remote_verifier(self):
@@ -364,16 +327,16 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         evidence = {"passed": True}
         with patch("backend.runtime.EXECUTION_PROVIDER", "upstash"), patch(
-            "backend.runtime.verify_in_upstash", new=AsyncMock(return_value=evidence)
+            "backend.runtime.verify_in_sandbox", new=AsyncMock(return_value=evidence)
         ) as verify_remote:
             result = await verify_revision(Path("unused"))
         self.assertEqual(result, evidence)
-        verify_remote.assert_awaited_once_with(Path("unused"))
+        verify_remote.assert_awaited_once_with(Path("unused"), "upstash")
 
     async def test_upstash_verifier_deletes_box_on_harness_failure(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
-        from .upstash_executor import verify_in_upstash
+        from .sandbox_verifier import verify_in_sandbox
 
         class Files:
             async def mkdir(self, path, *, parents=False):
@@ -387,13 +350,12 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 return SimpleNamespace(exit_code=1, stdout="failure")
 
         box = SimpleNamespace(files=Files(), exec=Exec(), delete=AsyncMock())
-        with tempfile.TemporaryDirectory() as temporary:
-            config = Path(temporary)
+        with scratch(DATA) as config:
             for name in ("expense-contract.v1.json", "dashboard.v1.json", "cases.v1.json"):
                 (config / name).write_text("{}", encoding="utf-8")
-            with patch("backend.upstash_executor.AsyncEphemeralBox.create", new=AsyncMock(return_value=box)):
-                with self.assertRaisesRegex(RuntimeError, "install the pinned"):
-                    await verify_in_upstash(config)
+            with patch("backend.sandbox_verifier.UPSTASH_BOX_API_KEY", "fixture-key"), patch("backend.sandboxes.AsyncEphemeralBox.create", new=AsyncMock(return_value=box)):
+                with self.assertRaisesRegex(RuntimeError, "isolated Python environment"):
+                    await verify_in_sandbox(config, "upstash")
         box.delete.assert_awaited_once()
 
     async def test_labs(self):

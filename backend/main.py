@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from starlette.exceptions import HTTPException
 
-from .config import (CODEX_PILOT, DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, MODEL_PROVIDER,
+from .config import (DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, MODEL_PROVIDER,
                      SUPABASE_KEY, SUPABASE_URL)
 from .db import Agent, Artifact, Assignment, Command, Decision, Event, Incident, Project, Task, Version, transaction, uid
 from .lab import assert_exportable, run_lab
@@ -210,7 +210,7 @@ def retrieve(project_id: UUID, owner: Owner):
             .where(Assignment.project_id == project.id).order_by(Assignment.created_at)).all()
         artifacts = db.scalars(select(Artifact).where(Artifact.project_id == project.id)).all()
         workflow = project.spec.get("workflow", EXPENSE_WORKFLOW if project.spec.get("supported") else [])
-        return {**project_output(project), "coding_enabled": CODEX_PILOT, "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
+        return {**project_output(project), "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
                 "web_planning_enabled": MODEL_PROVIDER != "replay", "execution_enabled": EXECUTION_PROVIDER != "disabled",
                 "decisions": [{"id": row.id, "requester_id": row.requester_id, **row.snapshot} for row in decisions],
                 "team": [dict(id=row.id, role=task.role, name=agent.display_name, agent_id=agent.id, status=row.status,
@@ -499,25 +499,6 @@ async def control_project(project_id: UUID, control: Literal["pause", "resume", 
                 project.status = "stopped" if confirmed else "stop_unconfirmed"
                 emit(db, project, f"project.{project.status}", "team", {"leases_revoked": True})
     return result
-
-
-@api.post("/projects/{project_id}/coding/start")
-def start_coding(project_id: UUID, owner: Owner, key: Key = None):
-    from .coding_pilot import queue
-    if not CODEX_PILOT:
-        fail(404, "pilot_disabled", "The local coding pilot is disabled.")
-    with transaction(write=True) as db:
-        project = owned(db, str(project_id), owner, lock=True)
-        return idempotent(db, owner, f"coding:{project_id}", key, {}, lambda: queue(db, project))
-
-
-@api.post("/projects/{project_id}/coding/{job_id}/stop")
-def stop_coding(project_id: UUID, job_id: UUID, owner: Owner):
-    from .coding_pilot import stop
-    if not CODEX_PILOT:
-        fail(404, "pilot_disabled", "The local coding pilot is disabled.")
-    with transaction(write=True) as db:
-        return stop(db, owned(db, str(project_id), owner, lock=True), str(job_id))
 
 
 @api.post("/assignments/{assignment_id}/{action}")

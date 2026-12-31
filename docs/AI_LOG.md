@@ -57,3 +57,11 @@ Added approval-gated source drafts to the general web flow. Static and standard-
 Live local Qwen generated a validated student attendance draft with `app.py`, `index.html`, `script.js`, and `style.css`. Separate API tests checked approval, persistence, owner access, and invalidation after a plan edit. Frontend typecheck and the mocked Docker probe passed. No generated file was executed.
 
 Expanded the roadmap from the hackathon baseline to hosted AgentHive. Recorded runtime profiles, durable execution and private artifact storage, deployment of AgentHive itself, and publishing generated projects as release milestones. The user chose to deploy AgentHive itself first so users can sign in, build, preview, and export. Retained attendance as an acceptance project for the general runtime.
+
+## Unified sandbox migration
+
+Removed the legacy Docker Desktop broker, web draft readiness probe and coding pilot UI. Added a common sandbox lifecycle with a local Docker Sandboxes adapter and a remote Upstash Box adapter. Reused the reviewed expense verifier through both adapters. Kept generated source execution out of this migration because the durable scheduler, artifact assembly and acceptance contract are still pending.
+
+The first isolated test run used a fresh SQLite file without applying migrations. Applied the existing migrations to a fresh isolated test database for the rerun. Provider tests use synthetic fixtures. Live provider checks are tracked separately from mocked results.
+
+Windows rejected writes in the temporary directories created by two provider tests. Switched those tests to the existing workspace scratch helper. All 17 backend tests passed after migrating a fresh SQLite database. Frontend typecheck and production build passed. The Docker Sandboxes smoke command reported that `sbx` was missing. No Upstash Box was created.

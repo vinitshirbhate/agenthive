@@ -15,8 +15,11 @@ flowchart LR
     Recruit --> Build[Build]
     Build <--> Models[AI models]
     Build --> Assemble[Assemble]
-    Assemble --> Box[Upstash Box]
-    Box --> HostedHarness[Fixed app and test harness]
+    Assemble --> Sandbox[Shared sandbox interface]
+    Sandbox --> SBX[Docker Sandboxes]
+    Sandbox --> Box[Upstash Box]
+    SBX --> HostedHarness[Fixed app and test harness]
+    Box --> HostedHarness
     Assemble --> Local[Local lab verifier]
     Local --> Verify[Verify]
     HostedHarness --> Verify
@@ -26,10 +29,10 @@ flowchart LR
     Ship --> UI
 ```
 
-In hosted mode, Upstash Box runs the fixed verifier and harness against the
-assembled app. The harness is not a model-generated shell command or an
-Upstash-provided coding-agent harness. Local lab mode uses the local verifier
-instead and does not require Upstash.
+Docker Sandboxes runs the local sandbox path and Upstash Box runs the cloud
+path. Both use the same backend interface to execute the reviewed expense
+verification harness. The structured SQLite lab can still run independently.
+For setup and provider smoke tests, see the [sandbox guide](docs/setup.md#sandbox-providers).
 
 Editable diagrams: [system architecture](docs/agenthive-system-architecture.excalidraw)
 and [user flow](docs/agenthive-user-flow.excalidraw).

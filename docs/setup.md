@@ -24,7 +24,6 @@ Run `python -m backend.preflight` from the repository root to check the planned 
 
 After approving a static or Python web plan, select **Generate source draft** and **Inspect draft files**. This uses the configured live model and stores the draft and its file digests against the approved plan revision. It labels the source as unverified and shows source as text. Editing the plan removes the prior draft from the active revision. For slower local models, increase `MODEL_TIMEOUT_SECONDS` before starting FastAPI.
 
-For a local HTTP readiness check, build the existing Docker image with `docker build -t agenthive-codex:pilot sandbox/codex` and run `python -m backend.web_source_probe <project-id> <source-digest>` from the repository root. The probe requires Docker and uses an internal network with a separate HTTP checker. It checks the static index or Python `/health` route. Feature acceptance tests, hosted execution, and a browser preview are separate milestones.
 
 Set `MODEL_PROVIDER=ollama`, `MODEL_BASE_URL=http://127.0.0.1:11434` and `MODEL_NAME` to an installed local model to use Ollama's structured output API. For a Chat Completions runner, use `MODEL_PROVIDER=openai-compatible` and its base URL, typically ending in `/v1`. The selected model must support JSON object responses. Supply `MODEL_API_KEY` only if the test runner requires it. Use an authorized no-spend test runner and synthetic briefs. For a live run, create a fresh project after restarting the API. [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
 
@@ -84,15 +83,14 @@ The local worker CLI bypasses approvals and sandboxing, and the runner has a ful
 - Workspace panels use a responsive grid and an evidence Sheet. Hosted Realtime uses sequence catch-up as its source of truth. Graph animation and vector search are deferred.
 - The starter, model output and suite evidence are separate. Registry benchmark scores are labeled synthetic fixture data. See the [demo evidence](demo.md), the [recorded walkthrough](agenthive-demo.mp4), and the [one-page summary](agenthive-summary.pdf).
 
-### Headless Codex coding pilot
+### Sandbox providers
 
-The optional single-user pilot assigns the delivered project's backend lead a separate task: write a Python standard-library server that answers `GET /health`. A trusted client checks the candidate from a different container. The pilot stores the passing source and its SHA-256 digest in the workspace. It leaves the accepted project bundle and reputation untouched.
+AgentHive uses one execution interface for Docker Sandboxes on the laptop and Upstash Box in the cloud. Both currently run the reviewed expense verifier in an isolated workspace. The structured SQLite lab remains available without either provider.
 
-On Docker Desktop with Linux containers, start local Ollama and install a tool-capable model with the Ollama Responses API. The default model is `qwen3:8b`. The broker's relay must be able to reach Ollama at `host.docker.internal:11434`. Keep Ollama accessible only to your local environment. No OpenAI or Upstash API key is used for this pilot.
+1. For Windows, install the [standalone Docker Sandboxes CLI](https://docs.docker.com/sandboxes-cli/install/) and enable Windows Hypervisor Platform if required. Sign in with `sbx login`.
+2. Turn off host SSH agent forwarding with `sbx settings set ssh.agentForwardingEnabled false` and restart the sandbox daemon with `sbx daemon restart`.
+3. Run `python -m backend.sandbox_smoke --provider docker-sbx` to check mountless workspace creation, file transfer, execution and cleanup.
+4. Set `SANDBOX_PROVIDER=docker-sbx` and restart FastAPI to route expense verification through Docker Sandboxes. The runner allows the two PyPI package hosts within each verification sandbox. Use a dedicated Docker Sandboxes configuration with restricted outbound policy.
+5. For authorized cloud testing, set `UPSTASH_BOX_API_KEY`, then run `python -m backend.sandbox_smoke --provider upstash`. This creates a temporary Box and may incur usage charges. Set `SANDBOX_PROVIDER=upstash` to enable remote verification in FastAPI after the smoke test passes.
 
-1. Complete the local setup above. In the backend `.env`, set `ENABLE_CODEX_PILOT=true` and `CODEX_OLLAMA_MODEL=qwen3:8b`. Restart the API. Keep the SQLite lab and local test authentication enabled.
-2. Build the worker from the repository root: `docker build -t agenthive-codex:pilot sandbox/codex`. The fixed image contains Codex CLI, Python, and the relay/check programs. Building the image needs internet access.
-3. In a separate terminal run `.\.venv\Scripts\python.exe -m backend.codex_broker`. The API queues jobs; only the broker launches containers. Use the same database and data directory for both processes.
-4. Open a delivered project in **Workspace** and choose **Run coding assignment**. Follow the Builds timeline, use **Stop coding attempt** to revoke a job, and expand **Inspect verified app.py** after a pass.
-
-The pilot is one backend assignment with standard-library dependencies. It uses disposable, non-root workers, an internal per-attempt network, a private relay restricted to local model calls, bounded scratch storage, and a separate HTTP test client. It requires Codex workspace-write sandbox support in the Linux engine. A stopped broker reconciles interrupted jobs on restart. The optional hosted Upstash path still runs only the reviewed verifier. A complete Docker-backed Codex run remains unverified until exercised on Docker Desktop.
+`SANDBOX_PROVIDER` takes precedence over the existing `EXECUTION_PROVIDER` setting. Sandbox execution is opt-in. The standalone Docker container pilot, its project actions and its readiness probe have been retired. General app execution and previews are tracked in the roadmap.
