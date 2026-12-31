@@ -110,5 +110,17 @@ Use the specified canvas, panel, raised, action and focus colors with Geist Sans
 
 - [x] Retire the standalone Docker container coding pilot, its project actions and its UI. Keep previously saved project data.
 - [x] Use one typed workspace lifecycle for the fixed verifier through Docker Sandboxes and Upstash Box. Test mounting policy, command arguments, verdict validation and cleanup with mocked providers.
-- [ ] Live-test the standalone Docker Sandboxes CLI and the Upstash Box adapter. Run `python -m backend.sandbox_smoke --provider docker-sbx` locally and the Upstash variant once Box creation is authorized. Follow each smoke test with a synthetic expense project through the regular API.
+- [ ] Live-test both providers. Docker Sandboxes 0.57.0 passed `python -m backend.sandbox_smoke --provider docker-sbx`. Upstash smoke awaits Box creation access. Follow each smoke test with a synthetic expense project through the regular API.
 - [ ] Extend the interface as the general workflow needs streamed commands, versioned source handoffs, persisted leases, recovery and authenticated previews. General planning, headless Codex, parallel coding, verification of original projects, and private previews and exports remain active release gates.
+
+## Single-agent local build
+
+- [x] Add an opt-in build action for a current approved static or standard-library Python plan. Run Codex in its own mountless sandbox, validate the returned source, and check startup in a fresh sandbox.
+- [x] Add private source inspection and a Git bundle export for the current startup-checked digest. Verify approval, source integrity and owner isolation with synthetic test data.
+- [x] Complete the local Docker Sandboxes smoke and two live Codex builds through the project API. The field journal and Python museum inventory both passed startup checks and byte-for-byte bundle clone comparisons. See the AI log for project IDs.
+- [ ] Exercise plan generation and the build and export controls together in a browser.
+- [x] Add Node.js and pnpm through a shared profile catalog. A live Docker Sandboxes run installed a pinned dependency with a frozen lockfile and passed an offline build and HTTP startup check.
+- [x] Build a synthetic Next.js project through the approved-plan API and verify the frozen install, production build, startup and bundle clone. Browser planning and private preview remain open.
+- [x] Expose profile choices in the project brief and support additional self-hosted toolchains through a configured catalog and pinned kit mixins.
+- [ ] Run acceptance cases against the approved requirements, then add the owner-authorized preview gateway.
+- [ ] Add maker onboarding and version publishing in the marketplace. Profiles can build agent code, while marketplace identity, capability evidence and activation need their own workflow.

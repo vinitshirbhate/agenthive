@@ -25,7 +25,9 @@ const eventNames:Record<string,string> = {
   "check.failed":"Independent verification found a failure", "trust.updated":"Reputation updated",
   "project.delivered":"Verified revision delivered", "project.blocked":"Project needs attention", "project.stopped":"Project stopped",
   "task.started":"Task started", "repair.started":"Replacement started with retained artifacts",
-  "project.paused":"Project paused", "message.sent":"Message"
+  "project.paused":"Project paused", "message.sent":"Message",
+  "web_build.provisioning":"Preparing coding sandbox", "web_build.building":"Codex is building", "web_build.checking":"Checking app startup",
+  "web_build.startup_checked":"Startup check passed", "web_build.failed":"Local build failed"
 };
 const feature:Record<string,string> = {relevance:"Relevance",proficiency:"Proficiency",reputation:"Reputation",
   compatibility:"Compatibility",collaboration:"Collaboration",capacity:"Capacity"};
@@ -137,11 +139,21 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
     try {
       const draft=await api<{files:{path:string;task_id:string;content:string}[]}>(`${path}/web-source`,token);
       const names=new Map(project?.spec.web_plan?.tasks.map(task=>[task.id,task.title]));
-      show("Unverified source draft",<div className="evidence-stack">{draft.files.map(file=>
+      show(project?.spec.source_draft?.startup_checked ? "Source after sandbox check" : "Unverified source draft",
+        <div className="evidence-stack">{draft.files.map(file=>
         <details key={file.path}><summary>{file.path}</summary>
           <p className="muted">{names.get(file.task_id) ?? file.task_id}</p>
           <pre className="overflow-auto">{file.content}</pre>
         </details>)}</div>,source);
+    } catch (error) {setError((error as Error).message);}
+  }
+  async function downloadWebBuild(digest:string) {
+    try {
+      const file=await response(`${path}/web-build/export?digest=${encodeURIComponent(digest)}`,token);
+      const url=URL.createObjectURL(await file.blob());
+      const link=document.createElement("a");
+      link.href=url;link.download="project.bundle";link.click();
+      window.setTimeout(()=>URL.revokeObjectURL(url),1000);
     } catch (error) {setError((error as Error).message);}
   }
   function compare(decision:Decision,source:HTMLElement) {
@@ -191,12 +203,20 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
         <section className="panel padded plan"><h2>Project brief</h2>
           <form className="plan-form" onSubmit={event=>{
             event.preventDefault();
-            const brief=String(new FormData(event.currentTarget).get("brief"));
-            void command("web-plan",{brief,revision:project.revision},"plan");
+            const data=new FormData(event.currentTarget);
+            const brief=String(data.get("brief"));
+            const runtime=String(data.get("runtime") ?? "");
+            void command("web-plan",{brief,revision:project.revision,...(runtime ? {runtime} : {})},"plan");
           }}>
-            <Field><FieldLabel htmlFor="web-brief">What should the app do?</FieldLabel>
+            <Field><FieldLabel htmlFor="web-brief">What should the project do?</FieldLabel>
               <Textarea id="web-brief" name="brief" defaultValue={project.brief} minLength={8} maxLength={800} required/>
             </Field>
+            {!!project.build_profiles?.length && <Field><FieldLabel htmlFor="web-runtime">Build profile</FieldLabel>
+              <select id="web-runtime" name="runtime" defaultValue="">
+                <option value="">Let AgentHive choose</option>
+                {project.build_profiles.map(profile=><option key={profile} value={profile}>{profile}</option>)}
+              </select>
+            </Field>}
             <Button type="submit" disabled={busy || !project.web_planning_enabled}>{busy ? "Generating plan…" : "Generate plan"}</Button>
           </form>
         </section> : <BriefForm brief={project.brief} categories={project.spec.categories?.join(", ")} busy={busy}
@@ -205,6 +225,7 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
         <h2>{project.spec.web_plan ? "Review project plan" : "Confirm the plan"}</h2>
         {project.spec.web_plan ? <WebPlanReview plan={project.spec.web_plan} path={path}
           approved={project.spec.approved_revision===project.revision} busy={busy}
+          canBuild={!!project.local_web_build_enabled && !!project.build_profiles?.includes(project.spec.web_plan.runtime)}
           approve={()=>void command("web-plan/approve",{revision:project.revision})}/> : project.spec.supported ? <>
           <dl className="facts"><div><dt>Currency</dt><dd>{project.spec.currency}</dd></div><div><dt>Users</dt><dd>{project.spec.users}</dd></div>
             <div><dt>Storage</dt><dd>{project.spec.storage}</dd></div><div><dt>Example categories</dt><dd>{project.spec.categories?.join(", ")}</dd></div></dl>
@@ -218,16 +239,24 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
           <Link href="/" className="text-link">Start a new brief <ArrowRight size={15}/></Link>
         </>}
         {project.spec.approved_revision===project.revision && project.spec.web_plan &&
-          ["static","python-web"].includes(project.spec.web_plan.runtime) &&
+          (project.spec.source_draft || (project.local_web_build_enabled && project.build_profiles?.includes(project.spec.web_plan.runtime))
+            || project.draft_profiles?.includes(project.spec.web_plan.runtime)) &&
           <section className="evidence-stack">
-            <h3>Source draft</h3>
+            <h3>Project source</h3>
+            {project.local_web_build_enabled && project.build_profiles?.includes(project.spec.web_plan.runtime) && <Button disabled={busy}
+              onClick={()=>void command("web-build",{revision:project.revision})}>Build with local Codex</Button>}
             {project.spec.source_draft ? <>
-              <p className="muted">{project.spec.source_draft.files.length} files · Unverified</p>
+              <p className="muted">{project.spec.source_draft.files.length} files · {project.spec.source_draft.startup_checked
+                ? project.spec.source_draft.check_kind==="command_exit"
+                  ? "Command completed. Features unverified." : "Startup check passed. Features unverified."
+                : "Unverified draft"}</p>
               <p className="commit"><GitCommitHorizontal size={18}/>
                 <span className="mono break" title="Source revision digest">{project.spec.source_draft.digest}</span>
               </p>
-              <Button variant="outline" onClick={event=>void inspectSource(event.currentTarget)}>Inspect draft files</Button>
-            </> : <Button variant="outline" disabled={busy || !project.web_planning_enabled}
+              <Button variant="outline" onClick={event=>void inspectSource(event.currentTarget)}>Inspect files</Button>
+              {project.spec.source_draft.startup_checked && <Button variant="outline"
+                onClick={()=>void downloadWebBuild(project.spec.source_draft!.digest)}>Download Git bundle</Button>}
+            </> : project.draft_profiles?.includes(project.spec.web_plan.runtime) && <Button variant="outline" disabled={busy || !project.web_planning_enabled}
               onClick={()=>void command("web-source",{revision:project.revision})}
             >{busy ? "Generating source…" : "Generate source draft"}</Button>}
           </section>}
@@ -262,12 +291,13 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
   </main>;
 }
 
-function WebPlanReview({plan,path,approved,busy,approve}:{plan:WebPlan;path:string;approved:boolean;busy:boolean;approve:()=>void}) {
+function WebPlanReview({plan,path,approved,busy,canBuild,approve}:{plan:WebPlan;path:string;approved:boolean;busy:boolean;canBuild:boolean;approve:()=>void}) {
   const taskNames=new Map(plan.tasks.map(task=>[task.id,task.title]));
   return <div className="evidence-stack">
     <h3>{plan.title}</h3><p>{plan.deliverable}</p>
     {plan.reason ? <ErrorNotice message={plan.reason}/> : <>
-      <p className="muted">Web project execution is pending. You can review and revise this plan.</p>
+      <dl className="facts"><div><dt>Build profile</dt><dd>{plan.runtime}</dd></div></dl>
+      <p className="muted">{canBuild ? "A local sandbox is available for this profile." : "Local builds are unavailable for this profile in this workspace."}</p>
       <ol className="check-list">{plan.tasks.map(task=><li key={task.id}>
         <div className="evidence-stack">
           <h4>{task.title}</h4>

@@ -41,6 +41,93 @@ class PolicyTests(unittest.TestCase):
 
 
 class SandboxProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_node_build_requires_lockfile_and_builds_with_network_disabled(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        from .build_profiles import NODE
+        from .sandboxes import CommandResult
+        from .web_build import COLLECT, PROBE, build_web_source
+        from .web_source import SourceDraft
+
+        plan = {"runtime": "node-web", "tasks": [{"id": "build", "role": "frontend"}]}
+        compile(COLLECT, "collector", "exec")
+        compile(PROBE, "probe", "exec")
+        files = [
+            {"path": "package.json", "task_id": "build", "content": '{"name":"fixture"}'},
+            {"path": "pnpm-lock.yaml", "task_id": "build", "content": "lockfileVersion: '9.0'"},
+        ]
+        with self.assertRaisesRegex(ValueError, "missing required files"):
+            SourceDraft.model_validate({"files": files[:1]}).revision(plan, 3)
+
+        ok = CommandResult(0, "")
+        worker = SimpleNamespace(execute=AsyncMock(side_effect=[
+            ok, ok, CommandResult(0, json.dumps(files)),
+        ]), destroy=AsyncMock())
+        steps = []
+
+        async def run(argv, *, timeout):
+            steps.append(argv)
+            return ok
+
+        async def seal():
+            steps.append(("network-disabled",))
+
+        verifier = SimpleNamespace(write_text=AsyncMock(), execute=run, disable_network=seal, destroy=AsyncMock())
+        with patch("backend.web_build.DockerSandboxProvider", side_effect=[
+            SimpleNamespace(create=AsyncMock(return_value=worker)),
+            SimpleNamespace(create=AsyncMock(return_value=verifier)),
+        ]):
+            revision = await build_web_source("Build a synthetic Node site", plan, 3, Mock())
+        self.assertEqual(revision["runtime"], "node-web")
+        self.assertEqual(steps[1][-len(NODE.install):], NODE.install)
+        self.assertEqual(steps[2], ("network-disabled",))
+        self.assertEqual(steps[3][-len(NODE.build):], NODE.build)
+        verifier.destroy.assert_awaited_once()
+
+    async def test_web_build_checks_submitted_files_in_a_fresh_workspace(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        from .sandboxes import CommandResult, SandboxError
+        from .web_build import build_web_source
+
+        for runtime, entry, content in (
+            ("static", "index.html", "<h1>Field notes</h1>"),
+            ("python-web", "app.py", "# Synthetic inventory fixture"),
+        ):
+            with self.subTest(runtime=runtime):
+                plan = {"runtime": runtime, "tasks": [{"id": "build", "role": "frontend"}]}
+                worker = SimpleNamespace(execute=AsyncMock(side_effect=[
+                    CommandResult(0, ""), CommandResult(0, json.dumps([{"path": entry, "task_id": "build", "content": content}])),
+                ]), destroy=AsyncMock())
+                verifier = SimpleNamespace(write_text=AsyncMock(),
+                                           execute=AsyncMock(return_value=CommandResult(0, "")), destroy=AsyncMock())
+                worker_provider = SimpleNamespace(create=AsyncMock(return_value=worker))
+                verifier_provider = SimpleNamespace(create=AsyncMock(return_value=verifier))
+                stage = Mock()
+                with patch("backend.web_build.DockerSandboxProvider",
+                           side_effect=[worker_provider, verifier_provider]) as provider:
+                    record = await build_web_source("Synthetic brief", plan, 2, stage)
+                self.assertEqual(provider.call_args_list[0].kwargs, {"codex": True})
+                self.assertEqual(provider.call_args_list[1].kwargs, {})
+                verifier.write_text.assert_awaited_once_with("candidate/" + entry, content)
+                worker.destroy.assert_awaited_once()
+                verifier.destroy.assert_awaited_once()
+                self.assertEqual(record["files"][0]["content"], content)
+                self.assertEqual([call.args[0] for call in stage.call_args_list], ["provisioning", "building", "checking"])
+
+        worker.execute.reset_mock(side_effect=True)
+        worker.execute.side_effect = [
+            CommandResult(0, ""), CommandResult(0, json.dumps([{"path": entry, "task_id": "build", "content": content}])),
+        ]
+        worker.destroy.reset_mock()
+        verifier.destroy.reset_mock()
+        verifier.execute.return_value = CommandResult(1, "")
+        with patch("backend.web_build.DockerSandboxProvider", side_effect=[worker_provider, verifier_provider]):
+            with self.assertRaisesRegex(SandboxError, "startup check failed"):
+                await build_web_source("Synthetic brief", plan, 2, Mock())
+        worker.destroy.assert_awaited_once()
+        verifier.destroy.assert_awaited_once()
+
     async def test_local_smoke_uses_mountless_workspace_and_cleans_up(self):
         from unittest.mock import AsyncMock, patch
         from .sandbox_smoke import smoke
@@ -85,6 +172,40 @@ class SandboxProviderTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WebPlannerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_configured_language_uses_same_planner_and_source_contract(self):
+        from unittest.mock import AsyncMock, patch
+        from .build_profiles import BUILD_PROFILES, BuildProfile
+        from .web_plan import generate_web_plan
+        from .web_source import SourceDraft
+
+        go = BuildProfile(
+            description="Go command-line agent", entry="main.go", extensions={".go"},
+            kit="docker.io/example/go-tools@sha256:" + "1" * 64,
+            build=("go", "build", "-o", "agent", "main.go"), start=("./agent",), health=None,
+        )
+        response = {"runtime": "go-maker-v1", "title": "Maker tool", "deliverable": "Run the agent", "reason": None,
+                    "tasks": [{"id": "build", "title": "Build the agent", "outcome": "Runnable agent",
+                               "role": "backend_lead", "skills": ["go"], "depends_on": [], "checks": ["Run fixture"]}]}
+        with patch.dict(BUILD_PROFILES, {"go-maker-v1": go}), patch(
+            "backend.web_plan.request_model_json", new=AsyncMock(return_value=response)
+        ):
+            plan = await generate_web_plan("Build a Go agent", runtime="go-maker-v1")
+            source = SourceDraft(files=[dict(path="main.go", task_id="build", content="package main")])
+            self.assertEqual(source.revision(plan.model_dump(), 5)["entry"], "main.go")
+
+    async def test_selected_profile_is_retained_when_model_switches_runtime(self):
+        from unittest.mock import AsyncMock, patch
+        from .web_plan import generate_web_plan
+
+        first = {"runtime": "static", "title": "Maker tool", "deliverable": "Run the agent", "reason": None,
+                 "tasks": [{"id": "build", "title": "Build the agent", "outcome": "Runnable agent", "role": "backend_lead",
+                            "skills": ["node"], "depends_on": [], "checks": ["Run fixture"]}]}
+        with patch("backend.web_plan.request_model_json",
+                   new=AsyncMock(side_effect=[first, {**first, "runtime": "node-cli"}])) as model:
+            plan = await generate_web_plan("Build a small command-line agent", runtime="node-cli")
+        self.assertEqual(plan.runtime, "node-cli")
+        self.assertEqual(model.await_args.args[1]["properties"]["runtime"]["enum"], ["node-cli", "unsupported"])
+
     async def test_retries_invalid_dependency_and_sorts_valid_graph(self):
         from unittest.mock import AsyncMock, patch
         from .web_plan import generate_web_plan
@@ -151,6 +272,50 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         seed()
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
                                         headers={"Authorization": "Bearer agenthive-local-test"})
+
+    async def test_local_build_approval_and_exact_source_export(self):
+        from unittest.mock import AsyncMock, patch
+        from .web_plan import WebPlan
+        from .web_source import SourceDraft
+
+        brief = "Build a synthetic field notes website"
+        project = await self.post("/projects", {"brief": brief})
+        path = f"/projects/{project['id']}"
+        plan = WebPlan(title="Field notes", deliverable="A static site", runtime="static", reason=None,
+                       tasks=[dict(id="notes", title="Build notes", outcome="Notes render", role="frontend",
+                                   skills=["html"], depends_on=[], checks=["Read sample note"])])
+        content = "<h1>Synthetic field notes</h1>\n"
+        draft = SourceDraft(files=[dict(path="index.html", task_id="notes", content=content)])
+
+        async def build(brief, spec, revision, mark_stage):
+            mark_stage("building")
+            mark_stage("checking")
+            return draft.revision(spec, revision)
+
+        with patch("backend.main.MODEL_PROVIDER", "ollama"), patch("backend.main.LOCAL_WEB_BUILD", True), \
+                patch("backend.main.generate_web_plan", new=AsyncMock(return_value=plan)), \
+                patch("backend.main.build_web_source", new=AsyncMock(side_effect=build)) as runner:
+            revised = await self.post(path + "/web-plan", {"brief": brief, "revision": project["revision"]})
+            revision = {"revision": revised["revision"]}
+            await self.post(path + "/web-build", revision, expected=409)
+            runner.assert_not_awaited()
+            await self.post(path + "/web-plan/approve", revision)
+            result = await self.post(path + "/web-build", revision)
+            self.assertTrue(result["startup_checked"])
+            url = "/api/v1" + path + "/web-build/export"
+            bundle = await self.client.get(url, params={"digest": result["digest"]})
+            self.assertEqual(bundle.status_code, 200, bundle.text if bundle.status_code != 200 else "")
+            with scratch(DATA) as folder:
+                source = folder / "project.bundle"
+                source.write_bytes(bundle.content)
+                subprocess.run(["git", "-c", "core.autocrlf=false", "clone", str(source), str(folder / "clone")],
+                               check=True, capture_output=True, timeout=20)
+                self.assertEqual((folder / "clone" / "index.html").read_bytes(), content.encode())
+            other = await self.client.get(url, params={"digest": result["digest"]},
+                                          headers={"Authorization": "Bearer agenthive-local-isolation-test"})
+            self.assertEqual(other.status_code, 404)
+            await self.post(path + "/web-plan", {"brief": brief + " with photos", **revision})
+            self.assertEqual((await self.client.get(url, params={"digest": result["digest"]})).status_code, 409)
 
     async def asyncTearDown(self):
         await self.client.aclose()

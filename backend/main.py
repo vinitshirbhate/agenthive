@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import subprocess
 from contextlib import asynccontextmanager
 from datetime import timezone
 from typing import Annotated, Literal
@@ -16,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from starlette.exceptions import HTTPException
 
-from .config import (DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, MODEL_PROVIDER,
+from .config import (DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, LOCAL_WEB_BUILD, MODEL_PROVIDER,
                      SUPABASE_KEY, SUPABASE_URL)
 from .db import Agent, Artifact, Assignment, Command, Decision, Event, Incident, Project, Task, Version, transaction, uid
 from .lab import assert_exportable, run_lab
@@ -27,6 +28,9 @@ from .starter.app import create_app
 from .verification import digest, encoded
 from .web_plan import generate_web_plan
 from .web_source import RUNTIMES, generate_source, load_source, save_source
+from .build_profiles import BUILD_PROFILES, ProfileId, profile_digest
+from .web_build import BUILD_LOCK, build_web_source, export_source_bundle
+from .sandboxes import SandboxError
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +111,7 @@ class Start(Input):
 class WebPlanRequest(Input):
     brief: str = Field(min_length=8, max_length=800)
     revision: int = Field(ge=0)
+    runtime: ProfileId | None = None
 
 
 class Message(Input):
@@ -156,6 +161,14 @@ def event_output(row):
 def runtime_config():
     return dict(local_test_auth=LOCAL_AUTH, mode="replay" if MODEL_PROVIDER == "replay" else "live",
                 lab_mode=LAB_MODE, execution_provider=EXECUTION_PROVIDER)
+
+
+@api.get("/build-profiles")
+def build_profiles(owner: Owner):
+    return [{"id": key, "description": profile.description, "entry": profile.entry,
+             "required_files": profile.required_files, "toolchain": profile.toolchain,
+             "check": "command_exit" if profile.health is None else "http"}
+            for key, profile in BUILD_PROFILES.items()]
 
 
 @api.get("/agents")
@@ -212,6 +225,8 @@ def retrieve(project_id: UUID, owner: Owner):
         workflow = project.spec.get("workflow", EXPENSE_WORKFLOW if project.spec.get("supported") else [])
         return {**project_output(project), "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
                 "web_planning_enabled": MODEL_PROVIDER != "replay", "execution_enabled": EXECUTION_PROVIDER != "disabled",
+                "local_web_build_enabled": LOCAL_WEB_BUILD,
+                "build_profiles": list(BUILD_PROFILES), "draft_profiles": list(RUNTIMES),
                 "decisions": [{"id": row.id, "requester_id": row.requester_id, **row.snapshot} for row in decisions],
                 "team": [dict(id=row.id, role=task.role, name=agent.display_name, agent_id=agent.id, status=row.status,
                               attempt=row.attempt, decision_id=row.decision_id, task_id=task.id)
@@ -250,13 +265,15 @@ def plan(project_id: UUID, body: Plan, owner: Owner, key: Key = None):
 
 @api.post("/projects/{project_id}/web-plan")
 async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Key = None):
-    payload = body.model_dump()
+    payload = body.model_dump(exclude_none=True)
     action = f"web-plan:{project_id}"
     brief = body.brief.strip()
     if len(brief) < 8:
         fail(422, "brief_invalid", "Describe what you would like to build")
     if not key:
         fail(422, "idempotency_required", "Send an Idempotency-Key header")
+    if body.runtime and body.runtime not in BUILD_PROFILES:
+        fail(422, "build_runtime_unsupported", "Choose an available build profile")
 
     def check(project):
         if project.lab or project.status not in ("draft", "planning"):
@@ -275,7 +292,7 @@ async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Ke
     if MODEL_PROVIDER == "replay":
         fail(503, "planner_unavailable", "Configure a live model to generate a web project plan")
     try:
-        plan = await generate_web_plan(brief)
+        plan = await generate_web_plan(brief, runtime=body.runtime) if body.runtime else await generate_web_plan(brief)
     except httpx.TimeoutException:
         fail(504, "planner_timeout", "The planning model took too long. Try a shorter brief or a faster model.")
     except (httpx.HTTPError, ValueError, TypeError, LookupError) as error:
@@ -287,7 +304,8 @@ async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Ke
             project = owned(db, str(project_id), owner, lock=True)
             check(project)
             project.brief = brief
-            project.spec = {"workflow_version": "web-v1", "web_plan": plan.model_dump(mode="json")}
+            project.spec = {"workflow_version": "web-v1", "web_plan": plan.model_dump(mode="json"),
+                            "build_profile_digest": profile_digest(plan.runtime)}
             project.status = "planning"
             project.revision += 1
             emit(db, project, "plan.prepared", "team", {"revision": project.revision, "workflow_version": "web-v1",
@@ -402,6 +420,71 @@ def read_web_source(project_id: UUID, owner: Owner):
             return load_source(DATA, project.id, summary["digest"])
         except (OSError, ValueError, KeyError):
             fail(409, "source_draft_unavailable", "The saved source draft is unavailable or failed its integrity check")
+
+
+@api.post("/projects/{project_id}/web-build")
+async def run_web_build(project_id: UUID, body: Start, owner: Owner):
+    if not LOCAL_WEB_BUILD:
+        fail(404, "local_web_build_disabled", "Local Codex builds are disabled")
+    if BUILD_LOCK.locked():
+        fail(409, "local_web_build_busy", "A local build is already running. Try again when it finishes.")
+    async with BUILD_LOCK:
+        def current_plan(project):
+            if (project.status != "planning" or project.revision != body.revision
+                    or project.spec.get("approved_revision") != body.revision):
+                fail(409, "approval_required", "Approve the current plan before running a build")
+            plan = project.spec.get("web_plan")
+            if not plan or plan["runtime"] not in BUILD_PROFILES:
+                fail(422, "build_runtime_unsupported", "The approved runtime has no configured sandbox build profile")
+            if (saved := project.spec.get("build_profile_digest")) and saved != profile_digest(plan["runtime"]):
+                fail(409, "build_profile_changed", "The build profile changed. Generate a new plan and approve it.")
+            return plan
+
+        with transaction() as db:
+            project = owned(db, str(project_id), owner)
+            plan = current_plan(project)
+            brief = project.brief
+
+        def mark_stage(stage):
+            with transaction(write=True) as db:
+                project = owned(db, str(project_id), owner, lock=True)
+                current_plan(project)
+                emit(db, project, "web_build." + stage, "builds", {"revision": body.revision})
+
+        try:
+            record = await build_web_source(brief, plan, body.revision, mark_stage)
+        except (SandboxError, TimeoutError, ValueError, OSError) as error:
+            mark_stage("failed")
+            message = str(error) if isinstance(error, SandboxError) else "The local build timed out or returned invalid source."
+            fail(502, "local_web_build_failed", message)
+
+        with transaction(write=True) as db:
+            project = owned(db, str(project_id), owner, lock=True)
+            current_plan(project)
+            save_source(DATA, project.id, record)
+            summary = {key: record[key] for key in ("runtime", "entry", "plan_revision", "digest")}
+            summary["files"] = [{key: file[key] for key in ("path", "task_id", "sha256")} for file in record["files"]]
+            summary["startup_checked"] = True
+            summary["check_kind"] = "http" if BUILD_PROFILES[plan["runtime"]].health else "command_exit"
+            project.spec = {**project.spec, "source_draft": summary}
+            emit(db, project, "web_build.startup_checked", "builds", {"revision": body.revision, "digest": record["digest"]})
+            return summary
+
+
+@api.get("/projects/{project_id}/web-build/export")
+def export_web_build(project_id: UUID, owner: Owner, digest: str):
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        summary = project.spec.get("source_draft", {})
+        if (not summary.get("startup_checked") or summary.get("plan_revision") != project.revision
+                or summary.get("digest") != digest):
+            fail(409, "web_build_missing", "Run the startup check for the current source revision first")
+    try:
+        bundle = export_source_bundle(DATA, load_source(DATA, str(project_id), digest))
+    except (OSError, ValueError, LookupError, subprocess.SubprocessError):
+        fail(409, "bundle_unavailable", "The startup-checked source could not be exported")
+    return Response(bundle, media_type="application/octet-stream",
+                    headers={"Content-Disposition": 'attachment; filename="project.bundle"', "Cache-Control": "no-store"})
 
 
 @api.get("/projects/{project_id}/events")

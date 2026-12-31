@@ -88,9 +88,41 @@ The local worker CLI bypasses approvals and sandboxing, and the runner has a ful
 AgentHive uses one execution interface for Docker Sandboxes on the laptop and Upstash Box in the cloud. Both currently run the reviewed expense verifier in an isolated workspace. The structured SQLite lab remains available without either provider.
 
 1. For Windows, install the [standalone Docker Sandboxes CLI](https://docs.docker.com/sandboxes-cli/install/) and enable Windows Hypervisor Platform if required. Sign in with `sbx login`.
-2. Turn off host SSH agent forwarding with `sbx settings set ssh.agentForwardingEnabled false` and restart the sandbox daemon with `sbx daemon restart`.
+2. For a fresh installation without a network policy, run `sbx policy init deny-all`. Turn off host SSH agent forwarding with `sbx settings set ssh.agentForwardingEnabled false` and restart the sandbox daemon with `sbx daemon restart`.
 3. Run `python -m backend.sandbox_smoke --provider docker-sbx` to check mountless workspace creation, file transfer, execution and cleanup.
 4. Set `SANDBOX_PROVIDER=docker-sbx` and restart FastAPI to route expense verification through Docker Sandboxes. The runner allows the two PyPI package hosts within each verification sandbox. Use a dedicated Docker Sandboxes configuration with restricted outbound policy.
 5. For authorized cloud testing, set `UPSTASH_BOX_API_KEY`, then run `python -m backend.sandbox_smoke --provider upstash`. This creates a temporary Box and may incur usage charges. Set `SANDBOX_PROVIDER=upstash` to enable remote verification in FastAPI after the smoke test passes.
 
 `SANDBOX_PROVIDER` takes precedence over the existing `EXECUTION_PROVIDER` setting. Sandbox execution is opt-in. The standalone Docker container pilot, its project actions and its readiness probe have been retired. General app execution and previews are tracked in the roadmap.
+
+### Single-agent local web builds
+
+Use the local SQLite lab with `LOCAL_TEST_AUTH=true`. Sign in to Docker with `sbx login` and set up the Codex credential on the host with `sbx secret set openai --oauth`. Disable SSH agent forwarding as described above. Run the sandbox smoke check before enabling `ENABLE_LOCAL_WEB_BUILD=true` and restarting FastAPI.
+
+Generate and approve a plan with an available build profile. Choose **Build with local Codex** on the plan screen. Keep the request open while the build runs. Codex edits a mountless workspace. A separate sandbox receives the submitted files and checks the entry point. The plan then offers **Inspect files** and **Download Git bundle** for that source digest. A failed check leaves any previous saved source in place.
+
+The sandbox checks for a nonempty HTTP 200 response or a successful command exit, depending on the profile. Project-specific acceptance checks, hosted builds and interactive previews are separate milestones. This build action is restricted to local test authentication.
+
+### Build profiles for agent makers
+
+Describe your application or agent and name the framework in the brief. Pick a build profile on that screen or let the planner choose from the available catalog. The `node-web` and `node-cli` profiles share pinned Node.js 22.22.0 and pnpm 10.15.0 in Linux x64 sandboxes. For HTTP projects, define `build` and `start` scripts, commit a generated `pnpm-lock.yaml`, and serve port 8080. For CLI projects, let `start` demonstrate the agent with a bounded synthetic example and exit. In a clean sandbox, AgentHive installs the frozen lockfile with dependency lifecycle scripts disabled, turns off outbound networking, then builds and checks the result. The API exposes available profiles at `GET /api/v1/build-profiles`.
+
+To enable another language on a self-hosted AgentHive instance, point `AGENTHIVE_BUILD_PROFILES` at a JSON catalog on the API host and restart FastAPI. Each entry declares a description, required source files, permitted extensions, and commands. Supply a compatible Docker Sandboxes tool mixin pinned to an OCI digest if the language is unavailable in the base kit. For dependency installation, list exact registry hosts in the profile's `registries` field. The commands run only in the sandbox. A null `health` checks that the start command exits successfully. An HTTP path checks the response on port 8080.
+
+The following example describes a Go command-line agent. Replace the example kit reference with the digest of your own reviewed tool mixin.
+
+```json
+{
+  "go-cli-v1": {
+    "description": "Go command-line agent using a synthetic fixture and standard library only.",
+    "entry": "main.go",
+    "extensions": [".go", ".mod", ".md", ".json"],
+    "kit": "docker.io/example/go-tools@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "build": ["go", "build", "-o", "agent", "main.go"],
+    "start": ["./agent"],
+    "health": null
+  }
+}
+```
+
+Profile registration belongs to the deployment operator in this release. Ordinary project users can choose the language or framework in the brief and use any profile the operator enabled. Marketplace publishing, native target execution and project-specific feature verification are separate capabilities.

@@ -11,6 +11,7 @@ if DATABASE_URL.startswith(("postgres://", "postgresql://")):
     DATABASE_URL = "postgresql+psycopg://" + DATABASE_URL.split("://", 1)[1]
 LAB_MODE = os.getenv("LAB_MODE", "false").lower() == "true"
 LOCAL_AUTH = os.getenv("LOCAL_TEST_AUTH", "false").lower() == "true"
+LOCAL_WEB_BUILD = LOCAL_AUTH and os.getenv("ENABLE_LOCAL_WEB_BUILD", "false").lower() == "true"
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
 MODEL_PROVIDER = os.getenv("MODEL_PROVIDER", "replay")

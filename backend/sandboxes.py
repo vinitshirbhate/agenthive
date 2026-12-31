@@ -12,6 +12,11 @@ from typing import Literal, Protocol
 from uuid import uuid4
 
 from upstash_box import AsyncEphemeralBox
+from pydantic import TypeAdapter
+
+from .build_profiles import RegistryHost
+
+REGISTRY_HOSTS = TypeAdapter(tuple[RegistryHost, ...])
 
 
 class SandboxError(RuntimeError):
@@ -27,8 +32,7 @@ class SandboxSpec:
     def __post_init__(self):
         if self.runtime != "python" or not 60 <= self.ttl_seconds <= 900:
             raise ValueError("Unsupported sandbox specification")
-        if not set(self.registries) <= {"pypi.org", "files.pythonhosted.org"}:
-            raise ValueError("Unsupported package registry")
+        REGISTRY_HOSTS.validate_python(self.registries)
 
 
 @dataclass(frozen=True)
@@ -47,10 +51,15 @@ class SandboxProvider(Protocol):
     async def create(self, spec: SandboxSpec) -> Sandbox: ...
 
 
+ROUTE_DIRECTORY = re.compile(r"(?:\[\[\.\.\.[A-Za-z0-9_-]+\]\]|\[(?:\.\.\.)?[A-Za-z0-9_-]+\]|\([A-Za-z0-9_-]+\))")
+
+
 def validate_path(path: str) -> PurePosixPath:
+    parts = path.split("/")
     if len(path) > 200 or any(
-        part in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part)
-        for part in path.split("/")
+        not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part)
+        and not (index < len(parts) - 1 and ROUTE_DIRECTORY.fullmatch(part))
+        for index, part in enumerate(parts)
     ):
         raise ValueError("Invalid sandbox file path")
     return PurePosixPath(path)
@@ -163,16 +172,28 @@ class DockerSandbox:
     async def destroy(self) -> None:
         await sbx_checked("rm", "--force", self.name)
 
+    async def disable_network(self) -> None:
+        await sbx_checked("policy", "deny", "network", "--sandbox", self.name, "**")
+
 
 class DockerSandboxProvider:
+    def __init__(self, *, codex: bool = False, kit: str | None = None):
+        self.codex = codex
+        self.kit = kit
+
     async def create(self, spec: SandboxSpec) -> Sandbox:
         if await sbx_checked("settings", "get", "ssh.agentForwardingEnabled") != "false":
             raise SandboxError("Disable Docker Sandboxes SSH agent forwarding and restart its daemon")
+        if self.codex and not await sbx_checked("secret", "ls", "--global", "--service", "openai", "--quiet"):
+            raise SandboxError("Set up Codex OAuth using sbx secret set openai --oauth")
         sandbox = DockerSandbox("agenthive-" + uuid4().hex)
+        network = ("--deny-network", "**") if not self.codex and not spec.registries else ()
+        kit = ("--kit", self.kit) if self.kit else ()
         try:
             await sbx_checked(
                 "create", "--name", sandbox.name, "--skills=off", "--static-mcp", "none",
-                "--no-progress", "--cpus", "2", "--memory", "2g", "shell", timeout=120,
+                "--no-progress", "--cpus", "2", "--memory", "2g", *network, *kit,
+                "codex" if self.codex else "shell", timeout=240 if self.codex else 120,
             )
             for host in spec.registries:
                 await sbx_checked("policy", "allow", "network", "--sandbox", sandbox.name, host)

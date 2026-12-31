@@ -65,3 +65,23 @@ Removed the legacy Docker Desktop broker, web draft readiness probe and coding p
 The first isolated test run used a fresh SQLite file without applying migrations. Applied the existing migrations to a fresh isolated test database for the rerun. Provider tests use synthetic fixtures. Live provider checks are tracked separately from mocked results.
 
 Windows rejected writes in the temporary directories created by two provider tests. Switched those tests to the existing workspace scratch helper. All 17 backend tests passed after migrating a fresh SQLite database. Frontend typecheck and production build passed. The Docker Sandboxes smoke command reported that `sbx` was missing. No Upstash Box was created.
+
+## Local single-agent build
+
+WinGet found no applicable installer. Installed Docker Sandboxes 0.57.0 from Docker's signed Windows MSI after checking the release digest. The CLI starts and requires Docker account sign-in. Added an approval-gated Codex build, startup check in a fresh workspace, and an owner-scoped Git bundle export. The fixture bundle test uses a checkout with newline conversion disabled to compare the saved bytes. Mocked runs cover static and Python. Live OAuth, project acceptance tests and interactive previews remain open.
+
+Disabled SSH agent forwarding, restarted the daemon and initialized the missing network policy to deny outbound access by default. The local smoke test passed sandbox creation, file transfer, Python execution and cleanup. Confirmed an OpenAI service credential exists in the host store without reading its value. All 19 backend tests and the frontend typecheck and production build passed.
+
+The initial live field-journal request failed to produce an accepted source snapshot. Made the allowed file extensions explicit and gave source validation its own failure message. The synthetic static field journal then passed the real Codex turn, the independent startup check and a bundle clone that matched the saved source bytes. Project `f2047627-8c7e-464d-9c0b-38f46e4dcd0d` was recorded with fixture plan input through the normal API.
+
+The synthetic Python museum inventory also passed the real Codex turn, the fresh-sandbox startup check and the bundle clone byte comparison. Project `98929ed1-ef75-4935-a8df-7a2431332a92` used a fixture plan through the normal API.
+
+Separate fixture checks found three entries and filter controls in the journal HTML and confirmed that the inventory API returned JSON records from `GET /items` in another fresh sandbox. The local sandbox list was empty after the checks. The journal filter was not exercised in a browser.
+
+## Extensible agent and application toolchains
+
+Moved build commands and checks into a shared profile catalog consumed by the planner, sandbox runner and project UI. Added Node web and CLI profiles and a standard-library Python CLI profile. A deployment operator can add profiles with pinned Docker Sandboxes mixins, while project users can pick from the available profiles in the brief. Profile digests tie new plans to the configured build contract. Marketplace publishing is separate.
+
+The first Node bootstrap incorrectly limited the Node archive to 48 MiB. Both public archive integrity values matched after downloading the complete package, and the Node archive measured 51,256,249 bytes. Raised the bounded download limit to 64 MiB. A live sandbox reported Node.js 22.22.0 and pnpm 10.15.0, installed a locked npm dependency with lifecycle scripts disabled, and passed the build and HTTP startup after outbound access was denied. All 22 backend tests and the frontend production build passed.
+
+A live Codex turn built a synthetic Next.js agent dashboard through the approved-plan API. The fresh sandbox installed the recorded lockfile, ran the production build without outbound networking and passed the HTTP startup check. The six-file Git bundle cloned byte-for-byte against the saved revision. Project `07562f0d-24bf-4438-a4a5-d2ff357f61e9`, source digest `4c101ed3cac4ba8937dfe1f68fb33268d6dbed61c5f1d9aa126c7079dac17b52`. The test supplied the plan as a fixture.

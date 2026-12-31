@@ -8,7 +8,9 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .build_profiles import BUILD_PROFILES
 from .runtime import request_model_json
+from .sandboxes import ROUTE_DIRECTORY
 from .verification import SENSITIVE_TEXT, encoded
 
 RUNTIMES = {
@@ -24,16 +26,17 @@ class SourceFile(BaseModel):
 
     path: str = Field(min_length=1, max_length=160)
     task_id: str = Field(min_length=1, max_length=40)
-    content: str = Field(min_length=1, max_length=48_000)
+    content: str = Field(min_length=1, max_length=128_000)
 
 
 class SourceDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    files: list[SourceFile] = Field(min_length=1, max_length=16)
+    files: list[SourceFile] = Field(min_length=1, max_length=48)
 
     def revision(self, plan, plan_revision):
-        entry, extensions = RUNTIMES[plan["runtime"]]
+        profile = BUILD_PROFILES[plan["runtime"]]
+        entry, extensions = profile.entry, profile.extensions
         task_ids = {task["id"] for task in plan["tasks"]}
         files = sorted(self.files, key=lambda file: file.path)
         paths = set()
@@ -45,21 +48,23 @@ class SourceDraft(BaseModel):
             path_key = file.path.casefold()
             parents = {"/".join(parts[:i]).casefold() for i in range(1, len(parts))}
             if (path_key in paths or path_key in directories or paths & parents
-                    or any(not SEGMENT.fullmatch(part) or part.split(".")[0].lower() in RESERVED for part in parts)
+                    or any((not SEGMENT.fullmatch(part) and not (
+                        index < len(parts) - 1 and ROUTE_DIRECTORY.fullmatch(part)
+                    )) or part.split(".")[0].lower() in RESERVED for index, part in enumerate(parts))
                     or PurePosixPath(file.path).suffix not in extensions):
                 raise ValueError("Invalid or conflicting source path")
             if file.task_id not in task_ids:
                 raise ValueError("Source file has no task in the approved plan")
             data = file.content.encode("utf-8")
             total_size += len(data)
-            if total_size > 128_000 or b"\x00" in data or SENSITIVE_TEXT.search(data):
+            if len(data) > 128_000 or total_size > 512_000 or b"\x00" in data or SENSITIVE_TEXT.search(data):
                 raise ValueError("Source draft exceeds limits or contains credential-shaped material")
             paths.add(path_key)
             directories.update(parents)
             records.append(dict(path=file.path, task_id=file.task_id, sha256=hashlib.sha256(data).hexdigest(),
                                 content=file.content))
-        if entry not in {file.path for file in files}:
-            raise ValueError("The source draft is missing its entry point")
+        if not {entry, *profile.required_files} <= {file.path for file in files}:
+            raise ValueError("The source draft is missing required files for its runtime")
         result = {"runtime": plan["runtime"], "entry": entry, "plan_revision": plan_revision, "files": records}
         return {**result, "digest": hashlib.sha256(encoded(result)).hexdigest()}
 
