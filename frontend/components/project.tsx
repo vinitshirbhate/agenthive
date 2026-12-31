@@ -28,7 +28,9 @@ const eventNames:Record<string,string> = {
   "task.started":"Task started", "repair.started":"Replacement started with retained artifacts",
   "project.paused":"Project paused", "message.sent":"Message",
   "web_build.provisioning":"Preparing coding sandbox", "web_build.building":"Codex is building", "web_build.checking":"Checking app startup",
-  "web_build.startup_checked":"Startup check passed", "web_build.failed":"Local build failed"
+  "web_build.startup_checked":"Startup check passed", "web_build.failed":"Local build failed",
+  "web_build.queued":"Build queued", "web_build.cleaning":"Cleaning up build sandboxes",
+  "web_build.cancelling":"Cancellation requested", "web_build.cancelled":"Build cancelled"
 };
 const feature:Record<string,string> = {relevance:"Relevance",proficiency:"Proficiency",reputation:"Reputation",
   compatibility:"Compatibility",collaboration:"Collaboration",capacity:"Capacity"};
@@ -282,12 +284,26 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
           <ul className="check-list">{project.spec.acceptance?.map(check=><li key={check}><ArrowRight size={16}/>{check}</li>)}</ul>
           <Link href="/" className="text-link">Start a new brief <ArrowRight size={15}/></Link>
         </>}
+        {project.build_run && <section className="evidence-stack">
+          <h3>Local build</h3>
+          <p role="status">{project.build_run.status==="queued" ? "Queued. Waiting for the local build worker."
+            : project.build_run.status==="cleaning" ? "Waiting for sandbox cleanup."
+            : project.build_run.cancel_requested && project.build_run.status==="running" ? "Stopping the build…"
+            : eventNames["web_build." + (project.build_run.stage ?? project.build_run.status)] ?? project.build_run.status}</p>
+          <p className="muted mono">Run {project.build_run.id} · Plan revision {project.build_run.revision}</p>
+          {project.build_run.message && <p>{project.build_run.message}</p>}
+          {project.local_web_build_enabled && ["queued","running"].includes(project.build_run.status) &&
+            !project.build_run.cancel_requested &&
+            <Button variant="outline" disabled={busy}
+              onClick={()=>void command(`web-build/runs/${project.build_run!.id}/cancel`)}>Cancel build</Button>}
+        </section>}
         {project.spec.approved_revision===project.revision && project.spec.web_plan &&
           (project.spec.source_draft || (project.local_web_build_enabled && project.build_profiles?.includes(project.spec.web_plan.runtime))
             || project.draft_profiles?.includes(project.spec.web_plan.runtime)) &&
           <section className="evidence-stack">
             <h3>Project source</h3>
-            {project.local_web_build_enabled && project.build_profiles?.includes(project.spec.web_plan.runtime) && <Button disabled={busy}
+            {project.local_web_build_enabled && project.build_profiles?.includes(project.spec.web_plan.runtime) && <Button
+              disabled={busy || ["queued","running","cleaning"].includes(project.build_run?.status ?? "")}
               onClick={()=>void command("web-build",{revision:project.revision})}>Build with local Codex</Button>}
             {project.spec.source_draft ? <>
               <p className="muted">{project.spec.source_draft.files.length} files · {project.spec.source_draft.startup_checked

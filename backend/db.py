@@ -171,6 +171,18 @@ class Command(Base):
     result: Mapped[dict]
 
 
+class BuildRun(Base):
+    __tablename__ = "build_runs"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    revision: Mapped[int]
+    status: Mapped[str] = mapped_column(String(24))
+    stage: Mapped[str | None] = mapped_column(String(24))
+    cancel_requested: Mapped[bool] = mapped_column(default=False)
+    message: Mapped[str | None]
+    source_digest: Mapped[str | None] = mapped_column(String(64))
+    profile_digest: Mapped[str] = mapped_column(String(64))
+
+
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 if engine.dialect.name == "sqlite":
     @event.listens_for(engine, "connect")

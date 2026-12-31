@@ -9,13 +9,14 @@ down_revision = None
 
 def upgrade():
     bind = op.get_bind()
-    Base.metadata.create_all(bind)
+    tables = [table for table in Base.metadata.sorted_tables if table.name != "build_runs"]
+    Base.metadata.create_all(bind, tables=tables)
     op.execute("CREATE UNIQUE INDEX active_agent_version ON agent_versions (agent_id) WHERE active")
     op.execute("CREATE UNIQUE INDEX live_task_assignment ON assignments (task_id) "
                "WHERE status IN ('invited','accepted','running','submitted')")
     if bind.dialect.name == "postgresql":
-        for table in Base.metadata.tables:
-            op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+        for table in tables:
+            op.execute(f"ALTER TABLE {table.name} ENABLE ROW LEVEL SECURITY")
         if bind.exec_driver_sql("SELECT to_regnamespace('auth') IS NOT NULL").scalar():
             op.execute("CREATE POLICY read_own_projects ON projects FOR SELECT TO authenticated "
                        "USING (owner_id = (SELECT auth.uid()))")
@@ -26,4 +27,6 @@ def upgrade():
 
 
 def downgrade():
-    Base.metadata.drop_all(op.get_bind())
+    Base.metadata.drop_all(op.get_bind(), tables=[
+        table for table in Base.metadata.sorted_tables if table.name != "build_runs"
+    ])

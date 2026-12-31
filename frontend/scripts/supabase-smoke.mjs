@@ -88,6 +88,11 @@ async function smoke() {
   const a = await signIn("A", loginA);
   const b = await signIn("B", loginB);
   assert.notEqual(a.id, b.id, "The test requires two different identities");
+  const anonymous = createClient(url, key, options);
+  for (const client of [anonymous, a.supabase, b.supabase]) {
+    const { error } = await client.from("alembic_version").select("version_num").limit(1);
+    assert.ok(["42501", "PGRST205"].includes(error?.code), "Migration metadata must be inaccessible via the Data API");
+  }
   const agents = await request(a, "agents");
   assert.ok(Array.isArray(agents) && agents.length > 0, "The synthetic marketplace is empty");
   const one = await testProject(a, "A");

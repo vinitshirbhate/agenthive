@@ -101,7 +101,11 @@ Use the local SQLite lab with `LOCAL_TEST_AUTH=true` and run FastAPI on loopback
 
 If Docker lacks an OpenAI credential, the project prompts you to **Sign in with ChatGPT** when you first request a Codex action. Finish the authorization in the browser Docker opens on your computer, then repeat the project action. If the browser flow fails to open, run `sbx secret set openai --oauth` in your local terminal. This uses the Docker credential store for your OS account. To remove the global OpenAI credential from that store, use `sbx secret rm openai` in your terminal. That affects other local Docker Sandboxes using the same credential. Hosted per-user authorization is a separate milestone.
 
-Generate and approve a plan with an available build profile. Choose **Build with local Codex** on the plan screen. Keep the request open while the build runs. Codex edits a mountless workspace. A separate sandbox receives the submitted files and checks the entry point. The plan then offers **Inspect files** and **Download Git bundle** for that source digest. A failed check leaves any previous saved source in place.
+Upgrade the local database with `python -m alembic -c backend/alembic.ini upgrade head`. In a separate terminal with the same environment, database, and `AGENTHIVE_DATA`, start one local worker with `python -m backend.build_jobs`. The API can accept queued builds while the worker is offline.
+
+Generate and approve a plan with an available build profile. Choose **Build with local Codex** on the plan screen. The plan shows a run ID, its progress, and a cancel control. You can refresh or close the page while the worker runs. Codex edits a mountless workspace and a separate sandbox checks the entry point. After a passing check, the plan offers **Inspect files** and **Download Git bundle** for that digest.
+
+Queued builds survive restarts. When a worker restarts after an interrupted build, it cleans up the two sandboxes named for that run and marks the run failed so you can retry. Cleanup is retried while Docker is unavailable. A failed or cancelled build preserves any previously saved source for the same revision.
 
 The sandbox checks for a nonempty HTTP 200 response or a successful command exit, depending on the profile. Project-specific acceptance checks, hosted builds and interactive previews are separate milestones. This build action is restricted to local test authentication.
 

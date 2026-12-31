@@ -177,24 +177,30 @@ class DockerSandbox:
 
 
 class DockerSandboxProvider:
-    def __init__(self, *, codex: bool = False, kit: str | None = None):
+    def __init__(self, *, codex: bool = False, kit: str | None = None, name: str | None = None):
         self.codex = codex
         self.kit = kit
+        self.name = name
 
     async def create(self, spec: SandboxSpec) -> Sandbox:
         if await sbx_checked("settings", "get", "ssh.agentForwardingEnabled") != "false":
             raise SandboxError("Disable Docker Sandboxes SSH agent forwarding and restart its daemon")
         if self.codex and not await sbx_checked("secret", "ls", "--global", "--service", "openai", "--quiet"):
             raise SandboxError("Set up Codex OAuth using sbx secret set openai --oauth")
-        sandbox = DockerSandbox("agenthive-" + uuid4().hex)
+        sandbox = DockerSandbox(self.name or "agenthive-" + uuid4().hex)
         network = ("--deny-network", "**") if not self.codex and not spec.registries else ()
         kit = ("--kit", self.kit) if self.kit else ()
         try:
-            await sbx_checked(
+            create = asyncio.create_task(sbx_checked(
                 "create", "--name", sandbox.name, "--skills=off", "--static-mcp", "none",
                 "--no-progress", "--cpus", "2", "--memory", "2g", *network, *kit,
                 "codex" if self.codex else "shell", timeout=240 if self.codex else 120,
-            )
+            ))
+            try:
+                await asyncio.shield(create)
+            except asyncio.CancelledError:
+                await asyncio.gather(create, return_exceptions=True)
+                raise
             for host in spec.registries:
                 await sbx_checked("policy", "allow", "network", "--sandbox", sandbox.name, host)
         except (Exception, asyncio.CancelledError):

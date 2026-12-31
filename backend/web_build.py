@@ -1,6 +1,5 @@
 """A bounded, single-agent build for an approved local web plan."""
 
-import asyncio
 import json
 import os
 import subprocess
@@ -10,8 +9,6 @@ from .node_toolchain import BOOTSTRAP
 from .sandboxes import DockerSandboxProvider, SandboxError, SandboxSpec, open_sandbox
 from .web_source import SourceDraft
 from .verification import scratch
-
-BUILD_LOCK = asyncio.Lock()
 
 # The worker controls these bytes. The host validates the result as untrusted data.
 COLLECT = r"""
@@ -100,7 +97,7 @@ async def prepare_toolchain(sandbox, profile):
             raise SandboxError(f"Could not set up the pinned Node.js and {manager} toolchain in Docker Sandboxes")
 
 
-async def build_web_source(brief, plan, revision, mark_stage):
+async def build_web_source(brief, plan, revision, mark_stage, *, names=None):
     profile = BUILD_PROFILES[plan["runtime"]]
     task_ids = {task["id"] for task in plan["tasks"] if task["role"] != "qa"}
     if not task_ids:
@@ -121,7 +118,9 @@ async def build_web_source(brief, plan, revision, mark_stage):
     kit = {"kit": profile.kit} if profile.kit else {}
     mark_stage("provisioning")
     spec = SandboxSpec("python", registries=profile.registries)
-    async with open_sandbox(DockerSandboxProvider(codex=True, **kit), spec) as worker:
+    worker_name = {"name": names[0]} if names else {}
+    verifier_name = {"name": names[1]} if names else {}
+    async with open_sandbox(DockerSandboxProvider(codex=True, **kit, **worker_name), spec) as worker:
         await prepare_toolchain(worker, profile)
         mark_stage("building")
         turn = await worker.execute(
@@ -142,7 +141,7 @@ async def build_web_source(brief, plan, revision, mark_stage):
             raise SandboxError("Codex completed, but its source failed file, size, or task attribution validation") from error
 
     mark_stage("checking")
-    async with open_sandbox(DockerSandboxProvider(**kit), spec) as verifier:
+    async with open_sandbox(DockerSandboxProvider(**kit, **verifier_name), spec) as verifier:
         await prepare_toolchain(verifier, profile)
         for file in record["files"]:
             await verifier.write_text("candidate/" + file["path"], file["content"])

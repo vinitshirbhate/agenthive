@@ -341,20 +341,32 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         content = "<h1>Synthetic field notes</h1>\n"
         draft = SourceDraft(files=[dict(path="index.html", task_id="notes", content=content)])
 
-        async def build(brief, spec, revision, mark_stage):
+        from .build_jobs import work_once
+
+        async def build(brief, spec, revision, mark_stage, *, names):
+            self.assertEqual(len(set(names)), 2)
             mark_stage("building")
             mark_stage("checking")
             return draft.revision(spec, revision)
 
         with patch("backend.main.MODEL_PROVIDER", "ollama"), patch("backend.main.LOCAL_WEB_BUILD", True), \
                 patch("backend.main.generate_web_plan", new=AsyncMock(return_value=plan)), \
-                patch("backend.main.build_web_source", new=AsyncMock(side_effect=build)) as runner:
+                patch("backend.build_jobs.build_web_source", new=AsyncMock(side_effect=build)) as runner:
             revised = await self.post(path + "/web-plan", {"brief": brief, "revision": project["revision"]})
             revision = {"revision": revised["revision"]}
             await self.post(path + "/web-build", revision, expected=409)
             runner.assert_not_awaited()
             await self.post(path + "/web-plan/approve", revision)
-            result = await self.post(path + "/web-build", revision)
+            initial = await self.post(path + "/web-build", revision, expected=202)
+            run_path = path + "/web-build/runs/" + initial["id"]
+            self.assertEqual((await self.get(run_path))["status"], "queued")
+            self.assertEqual((await self.post(path + "/web-build", revision))["id"], initial["id"])
+            self.assertEqual((await self.post(run_path + "/cancel", {}))["status"], "cancelled")
+            run = await self.post(path + "/web-build", revision, expected=202)
+            runner.assert_not_awaited()
+            self.assertTrue(await work_once())
+            self.assertEqual((await self.get(path + "/web-build/runs/" + run["id"]))["status"], "succeeded")
+            result = (await self.get(path))["spec"]["source_draft"]
             self.assertTrue(result["startup_checked"])
             url = "/api/v1" + path + "/web-build/export"
             bundle = await self.client.get(url, params={"digest": result["digest"]})
@@ -368,6 +380,39 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             other = await self.client.get(url, params={"digest": result["digest"]},
                                           headers={"Authorization": "Bearer agenthive-local-isolation-test"})
             self.assertEqual(other.status_code, 404)
+            from .db import BuildRun
+            from .sandboxes import SandboxError
+
+            interrupted = await self.post(path + "/web-build", revision, expected=202)
+            with transaction(write=True) as db:
+                db.get(BuildRun, interrupted["id"]).status = "running"
+            interrupted_path = path + "/web-build/runs/" + interrupted["id"]
+            with patch("backend.build_jobs.cleanup", new=AsyncMock(side_effect=[
+                SandboxError("Docker unavailable"), None
+            ])) as cleanup:
+                self.assertTrue(await work_once())
+                self.assertEqual((await self.get(interrupted_path))["status"], "cleaning")
+                self.assertTrue(await work_once())
+                self.assertEqual((await self.get(interrupted_path))["status"], "failed")
+                self.assertEqual(cleanup.await_count, 2)
+            self.assertEqual(runner.await_count, 1)
+            self.assertEqual((await self.client.get(url, params={"digest": result["digest"]})).status_code, 200)
+            started = asyncio.Event()
+
+            async def long_build(*args, **kwargs):
+                started.set()
+                await asyncio.Future()
+
+            cancellable = await self.post(path + "/web-build", revision, expected=202)
+            cancel_path = path + "/web-build/runs/" + cancellable["id"]
+            with patch("backend.build_jobs.build_web_source", new=AsyncMock(side_effect=long_build)), \
+                    patch("backend.build_jobs.cleanup", new=AsyncMock()) as cleanup:
+                worker = asyncio.create_task(work_once())
+                await asyncio.wait_for(started.wait(), 3)
+                self.assertTrue((await self.post(cancel_path + "/cancel", {}))["cancel_requested"])
+                await asyncio.wait_for(worker, 5)
+                self.assertEqual((await self.get(cancel_path))["status"], "cancelled")
+                cleanup.assert_awaited_once_with(cancellable["id"])
             await self.post(path + "/web-plan", {"brief": brief + " with photos", **revision})
             self.assertEqual((await self.client.get(url, params={"digest": result["digest"]})).status_code, 409)
 

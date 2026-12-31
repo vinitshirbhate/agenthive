@@ -1,10 +1,13 @@
 # AgentHive implementation plan
 
+- [x] Protect hosted Alembic metadata. Revision `002` revoked client privileges and enabled RLS. Anonymous and both signed-in test clients received permission errors. Owner isolation for projects and events passed.
+
 ## User-owned Codex and general-purpose execution
 
 - [ ] **Local Codex connection.** The single-user lab prompts on the first Codex action and opens Docker's browser sign-in flow. The opt-in `local-codex` model provider uses the same host-managed account for planning. Verify first-time sign-in and resume in a browser with a dedicated test account.
 - [ ] **Automatic environments.** Vue and other JavaScript or TypeScript projects can select an included Yarn web or CLI profile. Finish multi-component resolution, other package ecosystems, project-scoped installer approval, and source-only fallback.
-- [ ] **Durable runs and parallel swarm.** Add restart-safe jobs and leases, task-specific marketplace recruitment, isolated sessions, persisted handoffs, revision assembly, and an inspectable workspace.
+- [x] **Durable local build runs.** Revision `003` stores queued builds. A separate single-host worker runs them, exposes progress and cancellation, and reconciles interrupted sandboxes before taking the next job. The backend integration test covers queueing, cancellation, cleanup retry, and exact-revision export.
+- [ ] **Parallel swarm.** Add task-specific marketplace recruitment, assignment leases, concurrent isolated sessions, persisted handoffs, revision assembly, and an inspectable workspace.
 - [ ] **Verification and delivery.** Add functional acceptance tests, scoped repair, private previews, revision comparison and rollback. Keep export bound to the source digest.
 - [ ] **Agent makers and hosting.** Publish tested agent versions using the managed runtime, add approved test integrations, then verify Upstash and approved hosted per-user ChatGPT authorization before enabling hosted execution. Pricing and billing are deferred.
 

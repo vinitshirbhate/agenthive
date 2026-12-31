@@ -19,7 +19,7 @@ from starlette.exceptions import HTTPException
 
 from .config import (DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, LOCAL_WEB_BUILD, MODEL_PROVIDER,
                      SUPABASE_KEY, SUPABASE_URL)
-from .db import Agent, Artifact, Assignment, Command, Decision, Event, Incident, Project, Task, Version, transaction, uid
+from .db import Agent, Artifact, Assignment, BuildRun, Command, Decision, Event, Incident, Project, Task, Version, transaction, uid
 from .lab import assert_exportable, run_lab
 from .local_codex import connection as local_codex
 from .runtime import adapter
@@ -30,7 +30,8 @@ from .verification import digest, encoded
 from .web_plan import generate_web_plan
 from .web_source import RUNTIMES, generate_source, load_source, save_source
 from .build_profiles import BUILD_PROFILES, ProfileId, profile_digest
-from .web_build import BUILD_LOCK, build_web_source, export_source_bundle
+from .build_jobs import ACTIVE as ACTIVE_BUILD_RUN, plan_error, public_run, transition
+from .web_build import export_source_bundle
 from .sandboxes import SandboxError
 
 logger = logging.getLogger(__name__)
@@ -113,8 +114,9 @@ async def ai_connections(owner: Owner):
 @api.post("/ai/connections/openai/connect", status_code=202)
 async def connect_codex(owner: Owner):
     require_local_codex_owner(owner)
-    if BUILD_LOCK.locked():
-        fail(409, "local_web_build_busy", "Wait for the current build to finish before connecting Codex.")
+    with transaction() as db:
+        if db.scalar(select(BuildRun.id).where(BuildRun.status.in_(ACTIVE_BUILD_RUN)).limit(1)):
+            fail(409, "local_web_build_busy", "Wait for the current build to finish before connecting Codex.")
     return {"codex": await local_codex.connect()}
 
 
@@ -249,7 +251,12 @@ def retrieve(project_id: UUID, owner: Owner):
             .where(Assignment.project_id == project.id).order_by(Assignment.created_at)).all()
         artifacts = db.scalars(select(Artifact).where(Artifact.project_id == project.id)).all()
         workflow = project.spec.get("workflow", EXPENSE_WORKFLOW if project.spec.get("supported") else [])
-        return {**project_output(project), "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
+        latest_build = None
+        if LOCAL_WEB_BUILD and owner == LOCAL_OWNER:
+            latest_build = db.scalar(select(BuildRun).where(BuildRun.project_id == project.id)
+                                     .order_by(BuildRun.created_at.desc(), BuildRun.id.desc()).limit(1))
+        return {**project_output(project), "build_run": public_run(latest_build) if latest_build else None,
+                "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
                 "web_planning_enabled": MODEL_PROVIDER != "replay" and (MODEL_PROVIDER != "local-codex" or owner == LOCAL_OWNER),
                 "execution_enabled": EXECUTION_PROVIDER != "disabled",
                 "local_web_build_enabled": LOCAL_WEB_BUILD and owner == LOCAL_OWNER,
@@ -456,54 +463,57 @@ def read_web_source(project_id: UUID, owner: Owner):
             fail(409, "source_draft_unavailable", "The saved source draft is unavailable or failed its integrity check")
 
 
-@api.post("/projects/{project_id}/web-build")
-async def run_web_build(project_id: UUID, body: Start, owner: Owner):
-    if not LOCAL_WEB_BUILD:
-        fail(404, "local_web_build_disabled", "Local Codex builds are disabled")
+@api.post("/projects/{project_id}/web-build", status_code=202)
+def queue_web_build(project_id: UUID, body: Start, owner: Owner, key: Key = None):
     require_local_codex_owner(owner)
-    if BUILD_LOCK.locked():
-        fail(409, "local_web_build_busy", "A local build is already running. Try again when it finishes.")
-    async with BUILD_LOCK:
-        def current_plan(project):
-            if (project.status != "planning" or project.revision != body.revision
-                    or project.spec.get("approved_revision") != body.revision):
-                fail(409, "approval_required", "Approve the current plan before running a build")
-            plan = project.spec.get("web_plan")
-            if not plan or plan["runtime"] not in BUILD_PROFILES:
-                fail(422, "build_runtime_unsupported", "The approved runtime has no configured sandbox build profile")
-            if (saved := project.spec.get("build_profile_digest")) and saved != profile_digest(plan["runtime"]):
-                fail(409, "build_profile_changed", "The build profile changed. Generate a new plan and approve it.")
-            return plan
+    with transaction(write=True) as db:
+        project = owned(db, str(project_id), owner, lock=True)
 
-        with transaction() as db:
-            project = owned(db, str(project_id), owner)
-            plan = current_plan(project)
-            brief = project.brief
+        def queue():
+            error = plan_error(project, body.revision)
+            if error:
+                fail(422 if error[0] == "build_runtime_unsupported" else 409, *error)
+            active = db.scalar(select(BuildRun).where(BuildRun.project_id == project.id,
+                                                     BuildRun.status.in_(ACTIVE_BUILD_RUN)))
+            if active:
+                if active.revision != body.revision:
+                    fail(409, "local_web_build_busy", "Cancel the previous revision's build first.")
+                return public_run(active)
+            run = BuildRun(id=uid(), project_id=project.id, revision=body.revision, status="queued",
+                           cancel_requested=False, profile_digest=profile_digest(project.spec["web_plan"]["runtime"]))
+            db.add(run)
+            transition(db, project, run, "queued")
+            return public_run(run)
 
-        def mark_stage(stage):
-            with transaction(write=True) as db:
-                project = owned(db, str(project_id), owner, lock=True)
-                current_plan(project)
-                emit(db, project, "web_build." + stage, "builds", {"revision": body.revision})
+        return idempotent(db, owner, f"web-build:{project_id}", key, body.model_dump(), queue)
 
-        try:
-            record = await build_web_source(brief, plan, body.revision, mark_stage)
-        except (SandboxError, TimeoutError, ValueError, OSError) as error:
-            mark_stage("failed")
-            message = str(error) if isinstance(error, SandboxError) else "The local build timed out or returned invalid source."
-            fail(502, "local_web_build_failed", message)
 
-        with transaction(write=True) as db:
-            project = owned(db, str(project_id), owner, lock=True)
-            current_plan(project)
-            save_source(DATA, project.id, record)
-            summary = {key: record[key] for key in ("runtime", "entry", "plan_revision", "digest")}
-            summary["files"] = [{key: file[key] for key in ("path", "task_id", "sha256")} for file in record["files"]]
-            summary["startup_checked"] = True
-            summary["check_kind"] = "http" if BUILD_PROFILES[plan["runtime"]].health else "command_exit"
-            project.spec = {**project.spec, "source_draft": summary}
-            emit(db, project, "web_build.startup_checked", "builds", {"revision": body.revision, "digest": record["digest"]})
-            return summary
+@api.get("/projects/{project_id}/web-build/runs/{run_id}")
+def web_build_status(project_id: UUID, run_id: UUID, owner: Owner):
+    require_local_codex_owner(owner)
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        run = db.get(BuildRun, str(run_id))
+        if not run or run.project_id != project.id:
+            fail(404, "build_run_missing", "Build run not found")
+        return public_run(run)
+
+
+@api.post("/projects/{project_id}/web-build/runs/{run_id}/cancel")
+def cancel_web_build(project_id: UUID, run_id: UUID, owner: Owner):
+    require_local_codex_owner(owner)
+    with transaction(write=True) as db:
+        project = owned(db, str(project_id), owner, lock=True)
+        run = db.get(BuildRun, str(run_id))
+        if not run or run.project_id != project.id:
+            fail(404, "build_run_missing", "Build run not found")
+        if run.status in ACTIVE_BUILD_RUN and not run.cancel_requested:
+            run.cancel_requested = True
+            if run.status == "queued":
+                transition(db, project, run, "cancelled", message="Build cancelled before starting.")
+            else:
+                emit(db, project, "web_build.cancelling", "builds", {"run_id": run.id, "revision": run.revision})
+        return public_run(run)
 
 
 @api.get("/projects/{project_id}/web-build/export")
