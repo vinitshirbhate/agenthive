@@ -8,13 +8,14 @@ from contextlib import contextmanager
 from sqlalchemy import select
 
 from .build_profiles import BUILD_PROFILES, profile_digest
-from .config import DATA, LOCAL_WEB_BUILD
+from .config import DATA, LOCAL_BROWSER_CHECKS, LOCAL_WEB_BUILD
 from .db import BuildRun, Project, SwarmRun, transaction
 from .sandboxes import DockerSandbox, SandboxError, sbx_checked
 from .services import emit
 from .web_build import FunctionalCheckError, build_web_source
-from .web_source import save_source
+from .web_source import load_source, save_source
 from .web_swarm import build_swarm
+from .web_history import remember_revision
 
 ACTIVE = ("queued", "running", "cleaning")
 logger = logging.getLogger(__name__)
@@ -37,6 +38,8 @@ def plan_error(project, revision, expected=None):
     current = profile_digest(plan["runtime"]) if plan else None
     if not current:
         return "build_runtime_unsupported", "The approved runtime has no configured sandbox build profile"
+    if not LOCAL_BROWSER_CHECKS and any(case["kind"] == "browser" for case in plan.get("acceptance", [])):
+        return "browser_checks_disabled", "Enable local browser checks or generate a plan with HTTP checks."
     for pinned in (expected, project.spec.get("build_profile_digest")):
         if pinned and pinned != current:
             return "build_profile_changed", "The build profile changed. Generate a new plan and approve it."
@@ -111,6 +114,15 @@ async def work_once():
                 return True
             transition(db, project, run, "running", "provisioning")
             brief, plan, revision = project.brief, project.spec["web_plan"], run.revision
+            base_record = None
+            if base_digest := project.spec.get("base_source_digest"):
+                try:
+                    base_record = load_source(DATA, project.id, base_digest)
+                    if base_record["runtime"] != plan["runtime"]:
+                        raise ValueError("The saved base uses another runtime.")
+                except (OSError, LookupError, ValueError):
+                    transition(db, project, run, "failed", message="The saved base revision failed validation.")
+                    return True
 
     if recover:
         await finish_cleanup(run_id)
@@ -150,6 +162,8 @@ async def work_once():
         verification = report
 
     options = {"on_verification": remember_report} if plan.get("acceptance") else {}
+    if base_record:
+        options["base_record"] = base_record
     if is_swarm:
         names = dict(zip((task["id"] for task in plan["tasks"]), swarm_names(run_id)))
         names["__verifier__"] = sandbox_names(run_id)[1]
@@ -159,7 +173,7 @@ async def work_once():
     task = asyncio.create_task(build)
     try:
         record = await monitor(task)
-        if options and (not verification or not verification["passed"] or verification["digest"] != record["digest"]
+        if plan.get("acceptance") and (not verification or not verification["passed"] or verification["digest"] != record["digest"]
                         or verification["revision"] != revision):
             raise SandboxError("The build did not return a matching functional test report.")
         with transaction(write=True) as db:
@@ -179,7 +193,9 @@ async def work_once():
                     summary["functional_checked"] = True
                     run.verification = verification
                 summary["check_kind"] = "http" if BUILD_PROFILES[plan["runtime"]].health else "command_exit"
+                remember_revision(db, project)
                 project.spec = {**project.spec, "source_draft": summary}
+                remember_revision(db, project)
                 run.source_digest = record["digest"]
                 transition(db, project, run, "succeeded", "functional_checked" if verification else "startup_checked")
     except FunctionalCheckError as error:
@@ -190,6 +206,7 @@ async def work_once():
             if run.cancel_requested:
                 transition(db, project, run, "cancelled", message="Build cancelled.")
             else:
+                save_source(DATA, project.id, error.record)
                 run.verification = error.report
                 transition(db, project, run, "failed", message=str(error))
     except asyncio.CancelledError:
@@ -218,11 +235,11 @@ async def work_once():
 
 
 @contextmanager
-def worker_lock():
+def worker_lock(filename="build-worker.lock"):
     DATA.mkdir(parents=True, exist_ok=True)
     # A process lock releases on exit, including a hard stop. The database
     # retains the running row and the next worker reconciles its sandboxes.
-    with (DATA / "build-worker.lock").open("a+b") as handle:
+    with (DATA / filename).open("a+b") as handle:
         handle.seek(0)
         if handle.read(1) == b"":
             handle.write(b"0")

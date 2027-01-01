@@ -1,9 +1,11 @@
 import asyncio
 import logging
 import re
+import secrets
 import subprocess
 from contextlib import asynccontextmanager
 from datetime import timezone
+from difflib import unified_diff
 from typing import Annotated, Literal
 from uuid import UUID, uuid5, NAMESPACE_URL
 
@@ -19,7 +21,7 @@ from starlette.exceptions import HTTPException
 
 from .config import (DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, LOCAL_WEB_BUILD, MODEL_PROVIDER,
                      SUPABASE_KEY, SUPABASE_URL)
-from .db import Agent, Artifact, Assignment, BuildRun, Command, Decision, Event, Incident, Project, SwarmRun, Task, Version, transaction, uid
+from .db import Agent, Artifact, Assignment, BuildRun, Command, Decision, Event, Incident, PreviewRun, Project, SwarmRun, Task, Version, WebRevision, transaction, uid
 from .lab import assert_exportable, run_lab
 from .local_codex import connection as local_codex
 from .runtime import adapter
@@ -28,12 +30,14 @@ from .services import ACTIVE, OPEN, artifact_data, emit, fail, idempotent, owned
 from .starter.app import create_app
 from .verification import digest, encoded
 from .web_plan import generate_web_plan
-from .web_source import RUNTIMES, generate_source, load_source, save_source
+from .web_source import RUNTIMES, SourceDraft, generate_source, load_source, save_source
 from .build_profiles import BUILD_PROFILES, ProfileId, profile_digest
 from .build_jobs import ACTIVE as ACTIVE_BUILD_RUN, plan_error, public_run, transition
 from .web_build import export_source_bundle
 from .web_swarm import initial_tasks
 from .sandboxes import SandboxError
+from .web_history import remember_revision, summary as revision_summary
+from .preview_gateway import ACTIVE as ACTIVE_PREVIEW, clock, hash_token, preview_url, public_preview, ready
 
 logger = logging.getLogger(__name__)
 
@@ -141,10 +145,20 @@ class BuildStart(Start):
     swarm: bool = False
 
 
+class PreviewStart(Input):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class RevisionRestore(Start):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class WebPlanRequest(Input):
     brief: str = Field(min_length=8, max_length=800)
     revision: int = Field(ge=0)
     runtime: ProfileId | None = None
+    base_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    repair_run_id: UUID | None = None
 
 
 class Message(Input):
@@ -257,11 +271,15 @@ def retrieve(project_id: UUID, owner: Owner):
         artifacts = db.scalars(select(Artifact).where(Artifact.project_id == project.id)).all()
         workflow = project.spec.get("workflow", EXPENSE_WORKFLOW if project.spec.get("supported") else [])
         latest_build = None
+        current_preview = None
         if LOCAL_WEB_BUILD and owner == LOCAL_OWNER:
             latest_build = db.scalar(select(BuildRun).where(BuildRun.project_id == project.id)
                                      .order_by(BuildRun.created_at.desc(), BuildRun.id.desc()).limit(1))
+            current_preview = db.scalar(select(PreviewRun).where(PreviewRun.project_id == project.id)
+                                        .order_by(PreviewRun.created_at.desc(), PreviewRun.id.desc()).limit(1))
         return {**project_output(project), "build_run": (
                     public_run(latest_build, db.get(SwarmRun, latest_build.id)) if latest_build else None),
+                "web_preview": public_preview(current_preview) if current_preview else None,
                 "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
                 "web_planning_enabled": MODEL_PROVIDER != "replay" and (MODEL_PROVIDER != "local-codex" or owner == LOCAL_OWNER),
                 "execution_enabled": EXECUTION_PROVIDER != "disabled",
@@ -307,7 +325,7 @@ def plan(project_id: UUID, body: Plan, owner: Owner, key: Key = None):
 @api.post("/projects/{project_id}/web-plan")
 async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Key = None):
     require_local_model_owner(owner)
-    payload = body.model_dump(exclude_none=True)
+    payload = body.model_dump(mode="json", exclude_none=True)
     action = f"web-plan:{project_id}"
     brief = body.brief.strip()
     if len(brief) < 8:
@@ -316,12 +334,18 @@ async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Ke
         fail(422, "idempotency_required", "Send an Idempotency-Key header")
     if body.runtime and body.runtime not in BUILD_PROFILES:
         fail(422, "build_runtime_unsupported", "Choose an available build profile")
+    if body.base_digest and body.repair_run_id:
+        fail(422, "revision_invalid", "Choose either a passing base revision or a failed run to repair.")
 
     def check(project):
         if project.lab or project.status not in ("draft", "planning"):
             fail(409, "plan_frozen", "This project plan is frozen")
         if project.revision != body.revision:
             fail(409, "stale_plan", "Refresh the project before editing its plan")
+        if body.base_digest:
+            source = project.spec.get("source_draft") or {}
+            if not source.get("startup_checked") or source.get("digest") != body.base_digest:
+                fail(409, "revision_unavailable", "Request changes from the current checked revision.")
 
     with transaction() as db:
         project = owned(db, str(project_id), owner)
@@ -331,10 +355,55 @@ async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Ke
                 fail(409, "idempotency_collision", "The request key was used with different data")
             return previous.result
         check(project)
+        base_context = None
+        base_digest = body.base_digest
+        required_checks = None
+        runtime = body.runtime
+        if body.base_digest:
+            require_local_codex_owner(owner)
+            source = project.spec["source_draft"]
+            runtime = source["runtime"]
+            if body.runtime and body.runtime != runtime:
+                fail(422, "stack_change_unsupported", "Start a new project to change the runtime of an existing build.")
+            current_plan = project.spec["web_plan"]
+            base_context = {"brief": project.brief, "features": current_plan["deliverable"],
+                            "checks": current_plan.get("acceptance", []),
+                            "files": [file["path"] for file in source["files"]]}
+        elif body.repair_run_id:
+            require_local_codex_owner(owner)
+            run = db.get(BuildRun, str(body.repair_run_id))
+            if not run or run.project_id != project.id:
+                fail(404, "build_run_missing", "Build run not found.")
+            if run.status != "failed" or run.revision != project.revision or not run.verification:
+                fail(409, "repair_unavailable", "Select a functional failure from the current plan.")
+            if any(case.get("error") == "browser_unavailable" for case in run.verification["cases"]):
+                fail(409, "repair_unavailable", "Fix the browser verifier setup before planning a code repair.")
+            current_plan = project.spec["web_plan"]
+            runtime = current_plan["runtime"]
+            if body.runtime and body.runtime != runtime:
+                fail(422, "stack_change_unsupported", "The repair must use the current build profile.")
+            base_digest = run.verification["digest"]
+            try:
+                failed = load_source(DATA, project.id, base_digest)
+            except (OSError, ValueError):
+                fail(409, "revision_unavailable", "The failed source is no longer available.")
+            required_checks = current_plan.get("acceptance", [])
+            base_context = {"brief": project.brief, "features": current_plan["deliverable"], "checks": required_checks,
+                            "failed_checks": [case for case in run.verification["cases"] if not case["passed"]],
+                            "files": [file["path"] for file in failed["files"]]}
     if MODEL_PROVIDER == "replay":
         fail(503, "planner_unavailable", "Configure a live model to generate a web project plan")
     try:
-        plan = await generate_web_plan(brief, runtime=body.runtime) if body.runtime else await generate_web_plan(brief)
+        if base_context:
+            plan = await generate_web_plan(brief, runtime=runtime, previous=base_context)
+        else:
+            plan = await generate_web_plan(brief, runtime=runtime) if runtime else await generate_web_plan(brief)
+        plan_data = plan.model_dump(mode="json")
+        if required_checks and plan.tasks:
+            valid = {task.id for task in plan.tasks}
+            first = next((task.id for task in plan.tasks if task.role != "qa"), plan.tasks[0].id)
+            plan_data["acceptance"] = [{**case, "task_id": case["task_id"] if case["task_id"] in valid else first}
+                                       for case in required_checks]
     except (httpx.TimeoutException, TimeoutError):
         fail(504, "planner_timeout", "The planning model took too long. Try a shorter brief or a faster model.")
     except SandboxError as error:
@@ -347,9 +416,13 @@ async def web_plan(project_id: UUID, body: WebPlanRequest, owner: Owner, key: Ke
         def save():
             project = owned(db, str(project_id), owner, lock=True)
             check(project)
+            if LOCAL_WEB_BUILD and owner == LOCAL_OWNER:
+                remember_revision(db, project)
             project.brief = brief
-            project.spec = {"workflow_version": "web-v1", "web_plan": plan.model_dump(mode="json"),
+            project.spec = {"workflow_version": "web-v1", "web_plan": plan_data,
                             "build_profile_digest": profile_digest(plan.runtime)}
+            if base_digest and plan.runtime != "unsupported":
+                project.spec["base_source_digest"] = base_digest
             project.status = "planning"
             project.revision += 1
             emit(db, project, "plan.prepared", "team", {"revision": project.revision, "workflow_version": "web-v1",
@@ -558,6 +631,162 @@ def export_web_build(project_id: UUID, owner: Owner, digest: str):
         fail(409, "bundle_unavailable", "The startup-checked source could not be exported")
     return Response(bundle, media_type="application/octet-stream",
                     headers={"Content-Disposition": 'attachment; filename="project.bundle"', "Cache-Control": "no-store"})
+
+
+def owned_preview(db, project_id, preview_id, owner):
+    project = owned(db, str(project_id), owner)
+    run = db.get(PreviewRun, str(preview_id))
+    if not run or run.project_id != project.id:
+        fail(404, "preview_missing", "Preview not found.")
+    return run
+
+
+@api.post("/projects/{project_id}/web-previews", status_code=202)
+def queue_preview(project_id: UUID, body: PreviewStart, owner: Owner):
+    require_local_codex_owner(owner)
+    with transaction(write=True) as db:
+        project = owned(db, str(project_id), owner, lock=True)
+        source = project.spec.get("source_draft") or {}
+        if (source.get("digest") != body.digest or not source.get("startup_checked")
+                or source.get("plan_revision") != project.revision or source.get("check_kind") == "command_exit"):
+            fail(409, "preview_unavailable", "Build a web revision that passes its required checks first.")
+        runtime = source["runtime"]
+        pinned = profile_digest(runtime)
+        if not pinned or not BUILD_PROFILES[runtime].health or (project.spec.get("build_profile_digest") or pinned) != pinned:
+            fail(409, "preview_profile_changed", "Rebuild the web app with its current profile before previewing.")
+        remember_revision(db, project)
+        active = db.scalar(select(PreviewRun).where(PreviewRun.status.in_(ACTIVE_PREVIEW)).limit(1))
+        if active:
+            if active.project_id == project.id and active.digest == body.digest and active.expires_at > clock():
+                return public_preview(active)
+            fail(409, "preview_busy", "Close the current local preview or wait for its cleanup.")
+        run = PreviewRun(id=uid(), project_id=project.id, digest=body.digest, profile_digest=pinned,
+                         status="queued", expires_at=clock() + 600)
+        db.add(run)
+        return public_preview(run)
+
+
+@api.post("/projects/{project_id}/web-previews/{preview_id}/ticket")
+def issue_preview_ticket(project_id: UUID, preview_id: UUID, owner: Owner):
+    require_local_codex_owner(owner)
+    with transaction(write=True) as db:
+        run = owned_preview(db, project_id, preview_id, owner)
+        if not ready(db, run.id):
+            fail(409, "preview_not_ready", "The preview is not ready or has expired.")
+        ticket = secrets.token_urlsafe(32)
+        run.ticket_hash = hash_token(ticket)
+        run.ticket_expires_at = min(run.expires_at, clock() + 60)
+        return JSONResponse({"url": f"{preview_url(run.id)}/_agenthive/claim#{ticket}"},
+                            headers={"Cache-Control": "no-store"})
+
+
+@api.post("/projects/{project_id}/web-previews/{preview_id}/close")
+def close_preview(project_id: UUID, preview_id: UUID, owner: Owner):
+    require_local_codex_owner(owner)
+    with transaction(write=True) as db:
+        run = owned_preview(db, project_id, preview_id, owner)
+        run.expires_at = clock()
+        run.ticket_hash = run.session_hash = None
+        if run.status == "queued":
+            run.status = "expired"
+        elif run.status in ("starting", "ready"):
+            run.status = "cleaning"
+        return public_preview(run)
+
+
+@api.get("/projects/{project_id}/web-previews/{preview_id}/export")
+def export_preview_revision(project_id: UUID, preview_id: UUID, owner: Owner):
+    require_local_codex_owner(owner)
+    with transaction() as db:
+        run = owned_preview(db, project_id, preview_id, owner)
+        _, record = saved_revision(db, db.get(Project, run.project_id), run.digest)
+    try:
+        bundle = export_source_bundle(DATA, record)
+    except (OSError, ValueError, LookupError, subprocess.SubprocessError):
+        fail(409, "bundle_unavailable", "The preview source could not be exported.")
+    return Response(bundle, media_type="application/octet-stream",
+                    headers={"Content-Disposition": 'attachment; filename="project.bundle"', "Cache-Control": "no-store"})
+
+
+@api.get("/projects/{project_id}/web-revisions")
+def web_revisions(project_id: UUID, owner: Owner):
+    require_local_codex_owner(owner)
+    with transaction(write=True) as db:
+        project = owned(db, str(project_id), owner, lock=True)
+        remember_revision(db, project)
+        return [revision_summary(row) for row in db.scalars(
+            select(WebRevision).where(WebRevision.project_id == project.id)
+            .order_by(WebRevision.created_at.desc(), WebRevision.id.desc()).limit(30))]
+
+
+def saved_revision(db, project, digest):
+    row = db.scalar(select(WebRevision).where(WebRevision.project_id == project.id, WebRevision.digest == digest))
+    if not row:
+        fail(404, "revision_missing", "Saved revision not found.")
+    try:
+        return row.snapshot, load_source(DATA, project.id, row.digest)
+    except (OSError, ValueError):
+        fail(409, "revision_unavailable", "Saved revision could not be verified.")
+
+
+@api.get("/projects/{project_id}/web-revisions/compare")
+def compare_web_revisions(project_id: UUID, owner: Owner, left: str, right: str):
+    require_local_codex_owner(owner)
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        _, old = saved_revision(db, project, left)
+        _, new = saved_revision(db, project, right)
+    before, after = ({file["path"]: file["content"] for file in record["files"]} for record in (old, new))
+    changes = []
+    for path in sorted(before.keys() | after.keys()):
+        if before.get(path) == after.get(path):
+            continue
+        lines = list(unified_diff(before.get(path, "").splitlines(), after.get(path, "").splitlines(),
+                                  f"before/{path}", f"after/{path}", lineterm=""))
+        text = "\n".join(lines)
+        changes.append({"path": path, "diff": text[:5000], "truncated": len(text) > 5000})
+    return changes
+
+
+@api.post("/projects/{project_id}/web-revisions/restore")
+def restore_web_revision(project_id: UUID, body: RevisionRestore, owner: Owner, key: Key = None):
+    require_local_codex_owner(owner)
+    with transaction(write=True) as db:
+        project = owned(db, str(project_id), owner, lock=True)
+
+        def restore():
+            if project.revision != body.revision or project.status != "planning":
+                fail(409, "stale_plan", "Refresh the project before restoring a revision.")
+            if db.scalar(select(BuildRun.id).where(BuildRun.project_id == project.id,
+                                                   BuildRun.status.in_(ACTIVE_BUILD_RUN)).limit(1)):
+                fail(409, "local_web_build_busy", "Finish or cancel the active build before restoring.")
+            snapshot, record = saved_revision(db, project, body.digest)
+            current_profile = profile_digest(record["runtime"])
+            if not current_profile or (snapshot["profile_digest"] or current_profile) != current_profile:
+                fail(409, "build_profile_changed", "The saved build profile is no longer available.")
+            remember_revision(db, project)
+            next_revision = project.revision + 1
+            draft = SourceDraft.model_validate({"files": [
+                {field: file[field] for field in ("path", "task_id", "content")} for file in record["files"]
+            ]})
+            try:
+                restored = draft.revision(snapshot["plan"], next_revision,
+                                          inherited=any(file["task_id"] == "baseline" for file in record["files"]))
+            except ValueError:
+                fail(409, "revision_unavailable", "Saved source no longer satisfies the build contract.")
+            save_source(DATA, project.id, restored)
+            project.revision = next_revision
+            project.brief = snapshot["brief"]
+            project.spec = {"workflow_version": "web-v1", "web_plan": snapshot["plan"],
+                            "approved_revision": next_revision, "build_profile_digest": current_profile,
+                            "source_draft": {**snapshot["summary"], "digest": restored["digest"],
+                                             "plan_revision": next_revision, "restored_from": body.digest}}
+            remember_revision(db, project, restored_from=body.digest)
+            emit(db, project, "web_build.restored", "builds", {"digest": restored["digest"],
+                 "restored_from": body.digest, "revision": next_revision})
+            return project_output(project)
+
+        return idempotent(db, owner, f"restore:{project_id}", key, body.model_dump(), restore)
 
 
 @api.get("/projects/{project_id}/events")

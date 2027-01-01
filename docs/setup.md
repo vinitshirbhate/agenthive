@@ -119,7 +119,17 @@ Interrupted swarm runs use the same restart cleanup as single-agent builds. The 
 
 Upgrade the local database to migration `005` and restart the API and worker. Generate a new plan to see the executable checks before you approve it. HTTP checks can make ordered requests with synthetic JSON inputs, check status codes and text, and compare a JSON field. CLI checks pass arguments to the profile’s start command and check its exit code and output.
 
-The independent sandbox runs the approved checks on the assembled source. Open the build’s functional results in the plan to inspect the source digest and see which expectations matched. A failed check blocks that revision’s export. If an earlier build passed for the same plan, its bundle is still available and retains its own digest. Plans without executable checks report startup only. Browser interactions listed in the brief still need separate verification.
+The independent sandbox runs the approved checks on the assembled source. Open the build’s functional results in the plan to inspect the source digest and see which expectations matched. A failed check blocks that revision’s export. If an earlier build passed for the same plan, its bundle is still available and retains its own digest. Plans without executable checks report startup only. Browser behaviors without executable cases still need manual verification.
+
+### Private previews, follow-up builds, and revision history
+
+Apply migration `006`. Start `python -m backend.preview_gateway` from the repository root with the same local environment, database, and data directory as the API and worker. The gateway listens on loopback port 8010. Leave Docker Sandboxes running and allow localhost preview tabs in the browser.
+
+Use **Prepare preview** after a web build passes, then select **Open preview** when it is ready. Each preview runs at its own `*.localhost` origin and expires after 15 minutes. An owner gets a single-use ticket when opening it. **Download preview source** exports that preview’s exact revision. Closing a preview clears access and releases its sandbox. Local capacity is one preview at a time. Preview requests use a bounded HTTP relay, which does not support WebSockets or forwarding the generated app’s cookies.
+
+**Request changes** plans edits from the checked source. Workers preserve files they do not edit. File deletion and runtime changes are outside this edit path. **Plan repair** prepares a new plan from a failed build and carries forward its approved executable checks. Review and approve the repair plan before running it. **Revision history** shows file diffs and restores an old source as a new revision. Preview data lives only for that preview session.
+
+The `go-stdlib-web` and `go-stdlib-cli` profiles install checksum-pinned Go 1.25.5 in Linux x86-64 sandboxes and build offline using the standard library. Browser checks are opt-in with `ENABLE_LOCAL_BROWSER_CHECKS=true`. They use a pinned Docker Playwright kit whose signed dependency setup needs network access. The verifier blocks outbound access before it starts the generated app. Leave the flag off if the kit cannot provision. This laptop timed out during the live kit setup.
 
 The sandbox checks for a nonempty HTTP 200 response or a successful command exit, depending on the profile. Project-specific acceptance checks, hosted builds and interactive previews are separate milestones. This build action is restricted to local test authentication.
 

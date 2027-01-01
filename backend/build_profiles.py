@@ -23,7 +23,7 @@ class BuildProfile(BaseModel):
     entry: SourceName
     required_files: tuple[SourceName, ...] = Field(default=(), max_length=12)
     extensions: frozenset[Annotated[str, StringConstraints(pattern=r"^\.[a-z0-9]{1,12}$")]] = Field(min_length=1)
-    toolchain: Literal["system", "node-pnpm", "node-yarn"] = "system"
+    toolchain: Literal["system", "node-pnpm", "node-yarn", "go-stdlib"] = "system"
     kit: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}$")] | None = None
     registries: tuple[RegistryHost, ...] = Field(default=(), max_length=8)
     install: tuple[Argument, ...] = Field(default=(), max_length=20)
@@ -35,6 +35,8 @@ class BuildProfile(BaseModel):
     def validate_toolchain(self):
         if self.toolchain in {"node-pnpm", "node-yarn"} and "registry.npmjs.org" not in self.registries:
             raise ValueError("The Node toolchain requires the npm registry")
+        if self.toolchain == "go-stdlib" and "dl.google.com" not in self.registries:
+            raise ValueError("The Go toolchain requires the pinned download host")
         return self
 
 
@@ -98,10 +100,22 @@ PYTHON_CLI = PYTHON.model_copy(update={
                    "must run a bounded synthetic example and exit successfully.",
     "health": None,
 })
+GO_WEB = BuildProfile(
+    description="Go 1.25.5 standard-library web app with root main.go and go.mod. Serve HTTP 200 on /health at port 8080.",
+    entry="main.go", required_files=("go.mod",), extensions={".go", ".mod", ".md", ".html", ".css", ".js", ".json"},
+    toolchain="go-stdlib", registries=("dl.google.com",),
+    build=("env", "GOTOOLCHAIN=local", "GOPROXY=off", "CGO_ENABLED=0", "go", "build", "-o", "agenthive-app", "."),
+    start=("./agenthive-app",), health="/health",
+)
+GO_CLI = GO_WEB.model_copy(update={
+    "description": "Go 1.25.5 standard-library CLI with root main.go and go.mod. With no arguments, run a synthetic example and exit.",
+    "health": None,
+})
 BUILD_PROFILES = {
     "static": STATIC, "python-web": PYTHON, "python-cli": PYTHON_CLI,
     "node-web": NODE, "node-cli": NODE_CLI, "nextjs": NODE, "react": NODE,
     "node-yarn-web": yarn_profile(NODE), "node-yarn-cli": yarn_profile(NODE_CLI),
+    "go-stdlib-web": GO_WEB, "go-stdlib-cli": GO_CLI,
 }
 
 

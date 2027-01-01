@@ -254,7 +254,7 @@ class WebPlannerTests(unittest.IsolatedAsyncioTestCase):
 class WebSourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_executable_acceptance_checks_evaluate_observed_behavior(self):
         import base64
-        from .acceptance import HttpCase, CliCase, evaluate
+        from .acceptance import BrowserCase, HttpCase, CliCase, evaluate
 
         base = {"task_id": "inventory", "title": "Read inventory"}
         http = HttpCase.model_validate({**base, "kind": "http", "method": "GET", "path": "/items", "status": 200,
@@ -274,6 +274,14 @@ class WebSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(wrong["cases"][0]["assertions"][1]["passed"])
         with self.assertRaises(ValueError):
             HttpCase.model_validate({**http, "path": "//other.example/items"})
+        browser = BrowserCase.model_validate({**base, "kind": "browser", "path": "/",
+                                             "steps": [{"action": "click", "role": "button", "label": "Save"}],
+                                             "visible_text": "Saved"}).model_dump()
+        self.assertTrue(evaluate([browser], [observe(0, b"")], revision=2, digest="fixture")["passed"])
+        result = evaluate([browser], [{**observe(2, b""), "error": "browser_unavailable"}],
+                          revision=2, digest="fixture")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["cases"][0]["error"], "browser_unavailable")
 
     async def test_swarm_assembly_requires_a_dependency_to_edit_an_existing_file(self):
         from .sandboxes import SandboxError
@@ -287,6 +295,22 @@ class WebSourceTests(unittest.IsolatedAsyncioTestCase):
             assemble(plan, submissions, submissions.keys())
         submissions["second"] = ({"files": [edited]}, {"index.html": original})
         self.assertEqual(assemble(plan, submissions, submissions.keys()), {"index.html": edited})
+
+    async def test_followup_assembly_preserves_unchanged_source(self):
+        from .web_source import finalize_files, inherited_files
+        from .web_swarm import assemble
+
+        plan = {"runtime": "static", "tasks": [{"id": "edit"}]}
+        existing = {"files": [
+            {"path": "index.html", "task_id": "old", "content": "Old feature"},
+            {"path": "style.css", "task_id": "old", "content": "body {}"},
+        ]}
+        base = inherited_files(existing)
+        patch = {"files": [{"path": "index.html", "task_id": "edit", "content": "New feature"}]}
+        merged = assemble(plan, {"edit": (patch, base)}, {"edit"}, base)
+        record = finalize_files(merged.values(), plan, 2, inherited=True)
+        self.assertEqual([f["task_id"] for f in record["files"]], ["edit", "baseline"])
+        self.assertEqual(record["files"][1]["content"], "body {}")
 
     async def test_yarn_profile_requires_and_preserves_yarn_lock(self):
         from .web_source import SourceDraft
@@ -456,6 +480,77 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.client.aclose()
         engine.dispose()
 
+    async def test_private_preview_ticket_and_revision_restore(self):
+        from unittest.mock import AsyncMock, patch
+        from urllib.parse import urlsplit
+        from .build_profiles import profile_digest
+        from .db import PreviewRun
+        from .preview_gateway import app as gateway, clock
+        from .web_history import remember_revision
+        from .web_source import SourceDraft, save_source
+
+        project = await self.post("/projects", {"brief": "Build a synthetic garden page"})
+        path = f"/projects/{project['id']}"
+        first, second = [], []
+        with transaction(write=True) as db:
+            row = db.get(Project, project["id"])
+            plan = {"runtime": "static", "tasks": [{"id": "page"}]}
+            row.status = "planning"
+            for revision, content, result in ((1, "<p>Seed</p>", first), (2, "<p>Harvest</p>", second)):
+                record = SourceDraft(files=[dict(path="index.html", task_id="page", content=content)]).revision(plan, revision)
+                save_source(DATA, row.id, record)
+                result.append(record["digest"])
+                row.revision = revision
+                row.spec = {"workflow_version": "web-v1", "web_plan": plan, "approved_revision": revision,
+                            "build_profile_digest": profile_digest("static"), "source_draft": {
+                                **record, "startup_checked": True, "check_kind": "http"}}
+                remember_revision(db, row)
+        with patch("backend.main.LOCAL_WEB_BUILD", True):
+            history = await self.get(path + "/web-revisions")
+            self.assertEqual([row["revision"] for row in history], [2, 1])
+            diff = await self.get(path + f"/web-revisions/compare?left={first[0]}&right={second[0]}")
+            self.assertIn("+<p>Harvest</p>", diff[0]["diff"])
+            restored = await self.post(path + "/web-revisions/restore", {"digest": first[0], "revision": 2})
+            saved = restored["spec"]["source_draft"]
+            self.assertEqual(restored["revision"], 3)
+            self.assertEqual(saved["restored_from"], first[0])
+            self.assertNotEqual(saved["digest"], first[0])
+            self.assertEqual((await self.get(path + "/web-source"))["files"][0]["content"], "<p>Seed</p>")
+
+            preview = await self.post(path + "/web-previews", {"digest": saved["digest"]}, expected=202)
+            with transaction(write=True) as db:
+                run = db.get(PreviewRun, preview["id"])
+                run.status = "ready"
+                run.expires_at = clock() + 90
+            ticket_path = path + "/web-previews/" + preview["id"] + "/ticket"
+            ticket = await self.post(ticket_path, {})
+            bundle = await self.client.get("/api/v1" + path + "/web-previews/" + preview["id"] + "/export")
+            self.assertEqual(bundle.status_code, 200)
+            self.assertTrue(bundle.content.startswith(b"# v"))
+            response = await self.client.post("/api/v1" + ticket_path,
+                headers={"Authorization": "Bearer agenthive-local-isolation-test"})
+            self.assertEqual(response.status_code, 404)
+            url = urlsplit(ticket["url"])
+            origin = f"{url.scheme}://{url.netloc}"
+            mock_bridge = AsyncMock(return_value=(200, "text/html", None, b"<p>Seed</p>"))
+            async with httpx.AsyncClient(base_url=origin, transport=httpx.ASGITransport(app=gateway)) as browser:
+                self.assertEqual((await browser.get("/")).status_code, 403)
+                with patch("backend.preview_gateway.bridge", new=mock_bridge):
+                    self.assertEqual((await browser.post(url.path, content=url.fragment, headers={"origin": origin})).status_code, 204)
+                    self.assertEqual((await browser.post(url.path, content=url.fragment, headers={"origin": origin})).status_code, 403)
+                    response = await browser.get("/", headers={"Authorization": "Bearer synthetic"})
+                    self.assertEqual(response.text, "<p>Seed</p>")
+                    self.assertIn("form-action 'self'", response.headers["content-security-policy"])
+                    self.assertNotIn("authorization", mock_bridge.await_args.args[3])
+                    self.assertEqual((await browser.post("/", headers={"origin": "http://localhost:3000"})).status_code, 403)
+                    await self.post(path + "/web-previews/" + preview["id"] + "/close", {})
+                    self.assertEqual((await browser.get("/")).status_code, 403)
+            with transaction(write=True) as db:
+                db.get(PreviewRun, preview["id"]).status = "expired"
+            relaunched = await self.post(path + "/web-previews", {"digest": saved["digest"]}, expected=202)
+            self.assertNotEqual(relaunched["id"], preview["id"])
+            self.assertEqual(relaunched["digest"], preview["digest"])
+
     async def test_failed_functional_checks_block_export_and_preserve_previous_verified_source(self):
         from unittest.mock import AsyncMock, patch
         from .acceptance import evaluate
@@ -483,7 +578,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             observation = {"code": 200, "body": base64.b64encode(content.encode()).decode(), "error": None}
             report = evaluate(plan["acceptance"], [observation], revision=revision, digest=record["digest"])
             if not report["passed"]:
-                raise FunctionalCheckError(report)
+                raise FunctionalCheckError(report, record)
             on_verification(report)
             return record
 
@@ -506,6 +601,12 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             export = "/api/v1" + path + "/web-build/export"
             self.assertEqual((await self.client.get(export, params={"digest": states[0]["verification"]["digest"]})).status_code, 409)
             self.assertEqual((await self.client.get(export, params={"digest": states[1]["source_digest"]})).status_code, 200)
+            repaired = await self.post(path + "/web-plan", {
+                "brief": "Repair the approved inventory check.", "revision": planned["revision"],
+                "repair_run_id": states[-1]["id"],
+            })
+            self.assertEqual(repaired["spec"]["base_source_digest"], states[-1]["verification"]["digest"])
+            self.assertEqual(repaired["spec"]["web_plan"]["acceptance"], planned["spec"]["web_plan"]["acceptance"])
 
     async def test_local_swarm_runs_parallel_tasks_and_persists_handoff(self):
         from unittest.mock import AsyncMock, patch

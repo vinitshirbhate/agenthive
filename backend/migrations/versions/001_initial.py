@@ -9,7 +9,8 @@ down_revision = None
 
 def upgrade():
     bind = op.get_bind()
-    tables = [table for table in Base.metadata.sorted_tables if table.name not in {"build_runs", "swarm_runs"}]
+    tables = [table for table in Base.metadata.sorted_tables
+              if table.name not in {"build_runs", "swarm_runs", "preview_runs", "web_revisions"}]
     Base.metadata.create_all(bind, tables=tables)
     op.execute("CREATE UNIQUE INDEX active_agent_version ON agent_versions (agent_id) WHERE active")
     op.execute("CREATE UNIQUE INDEX live_task_assignment ON assignments (task_id) "
@@ -28,5 +29,6 @@ def upgrade():
 
 def downgrade():
     Base.metadata.drop_all(op.get_bind(), tables=[
-        table for table in Base.metadata.sorted_tables if table.name not in {"build_runs", "swarm_runs"}
+        table for table in Base.metadata.sorted_tables
+        if table.name not in {"build_runs", "swarm_runs", "preview_runs", "web_revisions"}
     ])

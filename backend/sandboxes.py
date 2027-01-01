@@ -177,10 +177,12 @@ class DockerSandbox:
 
 
 class DockerSandboxProvider:
-    def __init__(self, *, codex: bool = False, kit: str | None = None, name: str | None = None):
+    def __init__(self, *, codex: bool = False, kit: str | None = None, name: str | None = None,
+                 browser_kit: str | None = None):
         self.codex = codex
         self.kit = kit
         self.name = name
+        self.browser_kit = browser_kit
 
     async def create(self, spec: SandboxSpec) -> Sandbox:
         if await sbx_checked("settings", "get", "ssh.agentForwardingEnabled") != "false":
@@ -188,13 +190,13 @@ class DockerSandboxProvider:
         if self.codex and not await sbx_checked("secret", "ls", "--global", "--service", "openai", "--quiet"):
             raise SandboxError("Set up Codex OAuth using sbx secret set openai --oauth")
         sandbox = DockerSandbox(self.name or "agenthive-" + uuid4().hex)
-        network = ("--deny-network", "**") if not self.codex and not spec.registries else ()
-        kit = ("--kit", self.kit) if self.kit else ()
+        network = ("--deny-network", "**") if not self.codex and not spec.registries and not self.browser_kit else ()
+        kit = tuple(argument for ref in (self.kit, self.browser_kit) if ref for argument in ("--kit", ref))
         try:
             create = asyncio.create_task(sbx_checked(
                 "create", "--name", sandbox.name, "--skills=off", "--static-mcp", "none",
                 "--no-progress", "--cpus", "2", "--memory", "2g", *network, *kit,
-                "codex" if self.codex else "shell", timeout=240 if self.codex else 120,
+                "codex" if self.codex else "shell", timeout=240 if self.codex or self.browser_kit else 120,
             ))
             try:
                 await asyncio.shield(create)
@@ -208,7 +210,7 @@ class DockerSandboxProvider:
                 names = await sbx_checked("ls", "--quiet")
                 if sandbox.name in names.splitlines():
                     await sandbox.destroy()
-            except SandboxError as error:
+            except (SandboxError, OSError, TimeoutError) as error:
                 raise SandboxError(f"Could not confirm cleanup for {sandbox.name}") from error
             raise
         return sandbox

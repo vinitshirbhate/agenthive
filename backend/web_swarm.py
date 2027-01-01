@@ -12,7 +12,7 @@ from .db import Agent, Version, transaction
 from .sandboxes import DockerSandboxProvider, SandboxError, SandboxSpec, open_sandbox
 from .services import trust
 from .web_build import COLLECT, prepare_toolchain, sandbox_command, verify_web_source
-from .web_source import SourceDraft, save_source
+from .web_source import SourceDraft, finalize_files, inherited_files, save_source
 
 MAX_PARALLEL = 3
 ROLE_GUIDANCE = {
@@ -61,9 +61,9 @@ def shortlist(task, busy):
     return sorted(options, key=lambda row: (-row["score"], row["id"], row["version_id"]))
 
 
-def assemble(plan, completed, included):
+def assemble(plan, completed, included, initial=None):
     """Apply each validated patch against exactly the inputs its worker saw."""
-    result = {}
+    result = dict(initial or {})
     for task in plan["tasks"]:
         task_id = task["id"]
         if task_id not in included:
@@ -127,7 +127,8 @@ async def code_task(brief, plan, revision, task, agent, base, name):
             raise SandboxError(f"Task {task['id']} returned invalid files or attribution.") from error
 
 
-async def build_swarm(brief, plan, revision, project_id, names, mark_stage, record_task, *, on_verification=None):
+async def build_swarm(brief, plan, revision, project_id, names, mark_stage, record_task, *, on_verification=None,
+                      base_record=None):
     tasks = {task["id"]: task for task in plan["tasks"]}
     ancestors = {}
     for task in tasks.values():
@@ -136,6 +137,7 @@ async def build_swarm(brief, plan, revision, project_id, names, mark_stage, reco
     assigned = {}
     completed = {}
     waiting = dict(tasks)
+    initial = inherited_files(base_record)
 
     async def execute(task, agent, base, name):
         output = await code_task(brief, plan, revision, task, agent, base, name)
@@ -158,7 +160,7 @@ async def build_swarm(brief, plan, revision, project_id, names, mark_stage, reco
                         continue
                     record_task(task_id, "failed", message="No eligible marketplace agent for this role.")
                     raise SandboxError(f"No eligible marketplace agent for {task['title']}.")
-                base = assemble(plan, completed, ancestors[task_id])
+                base = assemble(plan, completed, ancestors[task_id], initial)
                 inputs = [{"task_id": parent, "digest": completed[parent][0]["digest"]}
                           for parent in tasks if parent in ancestors[task_id]]
                 record_task(task_id, "running", agent=agent, candidates=candidates, inputs=inputs)
@@ -184,12 +186,9 @@ async def build_swarm(brief, plan, revision, project_id, names, mark_stage, reco
         if assigned:
             await asyncio.gather(*assigned, return_exceptions=True)
 
-    merged = assemble(plan, completed, set(completed))
+    merged = assemble(plan, completed, set(completed), initial)
     try:
-        draft = SourceDraft.model_validate({"files": [
-            {key: file[key] for key in ("path", "task_id", "content")} for file in merged.values()
-        ]})
-        record = draft.revision(plan, revision)
+        record = finalize_files(merged.values(), plan, revision, inherited=bool(initial))
     except ValueError as error:
         raise SandboxError("The combined source failed validation. Check required files and task handoffs.") from error
     mark_stage("checking")

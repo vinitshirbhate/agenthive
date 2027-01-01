@@ -12,6 +12,7 @@ if DATABASE_URL.startswith(("postgres://", "postgresql://")):
 LAB_MODE = os.getenv("LAB_MODE", "false").lower() == "true"
 LOCAL_AUTH = os.getenv("LOCAL_TEST_AUTH", "false").lower() == "true"
 LOCAL_WEB_BUILD = LOCAL_AUTH and os.getenv("ENABLE_LOCAL_WEB_BUILD", "false").lower() == "true"
+LOCAL_BROWSER_CHECKS = LOCAL_WEB_BUILD and os.getenv("ENABLE_LOCAL_BROWSER_CHECKS", "false").lower() == "true"
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
 MODEL_PROVIDER = os.getenv("MODEL_PROVIDER", "replay")

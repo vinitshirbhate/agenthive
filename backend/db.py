@@ -190,6 +190,27 @@ class SwarmRun(Base):
     tasks: Mapped[dict]
 
 
+class PreviewRun(Base):
+    __tablename__ = "preview_runs"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    digest: Mapped[str] = mapped_column(String(64))
+    profile_digest: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    expires_at: Mapped[int]
+    ticket_hash: Mapped[str | None] = mapped_column(String(64))
+    ticket_expires_at: Mapped[int | None]
+    session_hash: Mapped[str | None] = mapped_column(String(64))
+    message: Mapped[str | None]
+
+
+class WebRevision(Base):
+    __tablename__ = "web_revisions"
+    __table_args__ = (UniqueConstraint("project_id", "digest"),)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    digest: Mapped[str] = mapped_column(String(64))
+    snapshot: Mapped[dict]
+
+
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 if engine.dialect.name == "sqlite":
     @event.listens_for(engine, "connect")

@@ -29,6 +29,7 @@ const eventNames:Record<string,string> = {
   "project.paused":"Project paused", "message.sent":"Message",
   "web_build.provisioning":"Preparing coding sandbox", "web_build.building":"Codex is building", "web_build.checking":"Checking app startup",
   "web_build.startup_checked":"Startup check passed", "web_build.functional_checked":"Approved functional checks passed",
+  "web_build.restored":"Saved source restored",
   "web_build.failed":"Local build failed",
   "web_build.queued":"Build queued", "web_build.cleaning":"Cleaning up build sandboxes",
   "web_build.cancelling":"Cancellation requested", "web_build.cancelled":"Build cancelled",
@@ -164,6 +165,29 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
     } catch (error) {setError((error as Error).message);return false;}
     finally {setBusy(false);}
   }
+  async function openPreview(previewId:string) {
+    const tab=window.open("about:blank","_blank");
+    if (!tab) {setError("Allow pop-ups to open the private preview.");return;}
+    tab.opener=null;
+    setError("");
+    try {
+      const result=await api<{url:string}>(`${path}/web-previews/${previewId}/ticket`,token,post());
+      tab.location.replace(result.url);
+    } catch (error) {
+      tab.close();
+      setError((error as Error).message);
+    }
+  }
+  async function showHistory(source:HTMLElement) {
+    try {
+      const rows=await api<RevisionRow[]>(`${path}/web-revisions`,token);
+      show("Revision history",<RevisionHistory rows={rows} token={token} path={path}
+        current={project?.spec.source_draft?.digest}
+        restore={async digest=>{
+          if (await command("web-revisions/restore",{revision:project!.revision,digest})) close();
+        }}/>,source);
+    } catch (error) {setError((error as Error).message);}
+  }
   async function openArtifact(id:string,file:string,source:HTMLElement) {
     try {
       const artifact = await api<{data:unknown;digest:string}>(`${path}/artifacts/${id}`,token);
@@ -185,9 +209,11 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
         </details>)}</div>,source);
     } catch (error) {setError((error as Error).message);}
   }
-  async function downloadWebBuild(digest:string) {
+  async function downloadWebBuild(digest:string,previewId?:string) {
     try {
-      const file=await response(`${path}/web-build/export?digest=${encodeURIComponent(digest)}`,token);
+      const endpoint=previewId ? `${path}/web-previews/${previewId}/export`
+        : `${path}/web-build/export?digest=${encodeURIComponent(digest)}`;
+      const file=await response(endpoint,token);
       const url=URL.createObjectURL(await file.blob());
       const link=document.createElement("a");
       link.href=url;link.download="project.bundle";link.click();
@@ -296,6 +322,13 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
           <p className="muted mono">Run {project.build_run.id} · Plan revision {project.build_run.revision}</p>
           {project.build_run.message && <p>{project.build_run.message}</p>}
           {project.build_run.verification && <FunctionalResults report={project.build_run.verification}/>}
+          {project.build_run.status==="failed" && project.build_run.verification &&
+            project.build_run.revision===project.revision && project.web_planning_enabled &&
+            !project.build_run.verification.cases.some(check=>check.error==="browser_unavailable") &&
+            <Button variant="outline" disabled={busy} onClick={()=>void command("web-plan",{
+              revision:project.revision,repair_run_id:project.build_run!.id,
+              brief:"Repair the failed acceptance cases. Keep the other approved behavior unchanged.",
+            })}>Plan repair</Button>}
           {project.build_run.tasks && <SwarmTasks tasks={project.build_run.tasks} inspect={async (taskId,source)=>{
             try {
               const handoff=await api<{digest:string;files:{path:string;content:string}[]}>(
@@ -336,10 +369,49 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
               <Button variant="outline" onClick={event=>void inspectSource(event.currentTarget)}>Inspect files</Button>
               {project.spec.source_draft.startup_checked && <Button variant="outline"
                 onClick={()=>void downloadWebBuild(project.spec.source_draft!.digest)}>Download Git bundle</Button>}
+              {project.local_web_build_enabled && project.spec.source_draft.startup_checked &&
+                project.spec.source_draft.check_kind==="http" &&
+                (!project.web_preview || !["queued","starting","ready","cleaning"].includes(project.web_preview.status)) &&
+                <Button disabled={busy} onClick={()=>void command("web-previews",{digest:project.spec.source_draft!.digest})}>
+                  {project.web_preview ? "Relaunch preview" : "Prepare preview"}
+                </Button>}
+              {project.local_web_build_enabled && project.spec.source_draft.startup_checked &&
+                <details><summary>Request changes</summary>
+                  <form className="plan-form" onSubmit={event=>{
+                    event.preventDefault();
+                    const data=new FormData(event.currentTarget);
+                    void command("web-plan",{brief:String(data.get("changes")),revision:project.revision,
+                      base_digest:project.spec.source_draft!.digest});
+                  }}>
+                    <Field><FieldLabel htmlFor="revision-changes">What should change?</FieldLabel>
+                      <Textarea id="revision-changes" name="changes" minLength={8} maxLength={800} required/>
+                    </Field>
+                    <Button type="submit" disabled={busy}>Plan changes</Button>
+                  </form>
+                </details>}
             </> : project.draft_profiles?.includes(project.spec.web_plan.runtime) && <Button variant="outline" disabled={busy || !project.web_planning_enabled}
               onClick={()=>void command("web-source",{revision:project.revision})}
             >{busy ? "Generating source…" : "Generate source draft"}</Button>}
           </section>}
+        {project.local_web_build_enabled && project.spec.web_plan && <>
+          {project.web_preview && <section className="evidence-stack">
+            <h3>Private preview</h3>
+            <p role="status"><Status value={project.web_preview.status}/> · Source <code>{project.web_preview.digest.slice(0,12)}</code></p>
+            {project.web_preview.message && <p>{project.web_preview.message}</p>}
+            {project.web_preview.status==="queued" && <p className="muted">Waiting for the local preview gateway on port 8010.</p>}
+            <div className="toolbar">
+              {project.web_preview.status==="ready" &&
+                <Button onClick={()=>void openPreview(project.web_preview!.id)}>Open preview</Button>}
+              <Button variant="outline" onClick={()=>void downloadWebBuild(project.web_preview!.digest,project.web_preview!.id)}>
+                Download preview source
+              </Button>
+              {["queued","starting","ready"].includes(project.web_preview.status) &&
+                <Button variant="outline" disabled={busy}
+                  onClick={()=>void command(`web-previews/${project.web_preview!.id}/close`)}>Close preview</Button>}
+            </div>
+          </section>}
+          <Button variant="outline" onClick={event=>void showHistory(event.currentTarget)}>Revision history</Button>
+        </>}
       </section>}
       {section==="team" && <div className="team-board"><Team project={project} onDecision={compare}/>
         {project.status==="blocked" && <Retry project={project} events={events} busy={busy} execute={()=>void command("start",{revision:project.revision})}/>}</div>}
@@ -399,6 +471,43 @@ function SwarmTasks({tasks,inspect}:{tasks:Record<string,BuildTask>;inspect:(id:
   </li>)}</ol>;
 }
 
+type RevisionRow = {digest:string;revision:number;runtime:string;restored_from:string|null};
+
+function RevisionHistory({rows,token,path,current,restore}:{rows:RevisionRow[];token:string;path:string;current?:string;restore:(digest:string)=>Promise<void>}) {
+  const [changes,setChanges]=useState<{path:string;diff:string;truncated:boolean}[]>();
+  const [error,setError]=useState("");
+  const [restoring,setRestoring]=useState<string>();
+  const baseline=current ?? rows[0]?.digest;
+  async function compare(digest:string) {
+    setError("");
+    try {
+      const query=new URLSearchParams({left:digest,right:baseline ?? digest});
+      setChanges(await api(`${path}/web-revisions/compare?${query}`,token));
+    } catch (error) {setError((error as Error).message);}
+  }
+  return <div className="evidence-stack">
+    <ErrorNotice message={error}/>
+    {!rows.length && <p>Build the project to save its first revision.</p>}
+    {rows.map(row=><section key={row.digest} className="panel padded evidence-stack">
+      <h3>Revision {row.revision}{row.digest===current && " · Current"}</h3>
+      <p>{row.runtime} · <code>{row.digest.slice(0,12)}</code></p>
+      {row.restored_from && <p>Restored from <code>{row.restored_from.slice(0,12)}</code></p>}
+      {row.digest!==baseline && <Button variant="outline" onClick={()=>void compare(row.digest)}>Compare to latest</Button>}
+      {row.digest!==current && <Button variant="outline" disabled={!!restoring&&restoring!==row.digest}
+        onClick={()=>restoring===row.digest ? void restore(row.digest) : setRestoring(row.digest)}>
+        {restoring===row.digest ? "Confirm restore" : "Restore as new revision"}
+      </Button>}
+      {restoring===row.digest && <Button variant="ghost" onClick={()=>setRestoring(undefined)}>Cancel</Button>}
+    </section>)}
+    {changes && <section className="evidence-stack"><h3>File changes</h3>
+      {!changes.length && <p>The source files match.</p>}
+      {changes.map(change=><details key={change.path}><summary>{change.path}</summary>
+        <pre className="mono break">{change.diff}</pre>{change.truncated&&<p>Diff shortened for display.</p>}
+      </details>)}
+    </section>}
+  </div>;
+}
+
 function FunctionalResults({report}:{report:VerificationReport}) {
   const passed=report.cases.filter(check=>check.passed).length;
   return <details open={!report.passed}>
@@ -439,7 +548,12 @@ function WebPlanReview({plan,path,approved,busy,canBuild,approve}:{plan:WebPlan;
           <strong>{check.title}</strong>
           <p>{taskNames.get(check.task_id)} · {check.kind==="http"
             ? `${check.method} ${check.path} → HTTP ${check.status}`
-            : `${check.args.length ? check.args.join(" ") : "No arguments"} → exit ${check.exit_code}`}</p>
+            : check.kind==="cli" ? `${check.args.length ? check.args.join(" ") : "No arguments"} → exit ${check.exit_code}`
+            : `Browser ${check.path} → see “${check.visible_text}”`}</p>
+          {check.kind==="browser" && !!check.steps.length && <ol className="plain-list">
+            {check.steps.map((step,i)=><li key={i}>{step.action==="fill" ? "Fill" : "Click"} {step.label}
+              {step.value && <> with <code>{step.value}</code></>}</li>)}
+          </ol>}
           {check.kind==="http" && check.body && <p>Input <code>{JSON.stringify(check.body)}</code></p>}
           {check.contains && <p>Requires text <code>{check.contains}</code></p>}
           {check.kind==="http" && check.json_match && <p>JSON field <code>{check.json_match.path.join(".") || "root"}</code>

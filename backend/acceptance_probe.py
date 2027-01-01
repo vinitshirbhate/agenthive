@@ -11,6 +11,33 @@ import sys
 import time
 
 LIMIT = 16384
+PLAYWRIGHT = """
+let chromium;
+try { ({ chromium } = require("playwright")); } catch { process.exit(2); }
+(async () => {
+  const input = JSON.parse(process.argv[1]);
+  const origin = "http://127.0.0.1:8080";
+  let browser;
+  try { browser = await chromium.launch(); } catch { process.exit(2); }
+  try {
+    const context = await browser.newContext({ serviceWorkers: "block" });
+    await context.route("**/*", route => {
+      const url = new URL(route.request().url());
+      return url.origin === origin ? route.continue() : route.abort();
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(2500);
+    await page.goto(origin + input.path);
+    for (const step of input.steps) {
+      if (step.action === "fill") await page.getByLabel(step.label, { exact: true }).fill(step.value);
+      else await page.getByRole(step.role, { name: step.label, exact: true }).click();
+    }
+    await page.getByText(input.visible_text, { exact: true }).waitFor({ state: "visible" });
+  } finally {
+    await browser.close();
+  }
+})().catch(() => { process.exitCode = 1; });
+"""
 
 
 def observation(code=None, body=b"", error=None):
@@ -74,6 +101,18 @@ def cli(command, args):
             stop(process)
 
 
+def browser(case):
+    with subprocess.Popen(["node", "-e", PLAYWRIGHT, json.dumps(case)], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True) as process:
+        try:
+            code = process.wait(timeout=20)
+            return observation(code, error="browser_unavailable" if code == 2 else None)
+        except subprocess.TimeoutExpired:
+            return observation(error="timed_out")
+        finally:
+            stop(process)
+
+
 def main():
     settings = json.loads(sys.argv[1])
     cases = settings["cases"]
@@ -89,7 +128,8 @@ def main():
             try:
                 if not wait_for_health(server, settings["health"]):
                     sys.exit(2)
-                observed = [request(case["method"], case["path"], case.get("body")) for case in cases]
+                observed = [browser(case) if case["kind"] == "browser"
+                            else request(case["method"], case["path"], case.get("body")) for case in cases]
             finally:
                 stop(server)
     print(json.dumps(observed, separators=(",", ":")))

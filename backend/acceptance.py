@@ -56,7 +56,34 @@ class CliCase(Case):
     contains: Text | None = None
 
 
-AcceptanceCase = Annotated[HttpCase | CliCase, Field(discriminator="kind")]
+class FillStep(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["fill"]
+    label: Text
+    value: Text
+
+
+class ClickStep(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["click"]
+    role: Literal["button", "link", "checkbox", "tab"]
+    label: Text
+
+
+class BrowserCase(Case):
+    kind: Literal["browser"]
+    path: Path
+    steps: list[Annotated[ClickStep | FillStep, Field(discriminator="action")]] = Field(max_length=4)
+    visible_text: Text
+
+    @model_validator(mode="after")
+    def local_path(self):
+        if self.path.startswith("//"):
+            raise ValueError("Use an application-relative browser path")
+        return self
+
+
+AcceptanceCase = Annotated[HttpCase | CliCase | BrowserCase, Field(discriminator="kind")]
 
 
 def same_json_scalar(actual, expected):
@@ -90,7 +117,7 @@ def evaluate(cases, observations, *, revision, digest):
         code, raw, error = observed["code"], observed["body"], observed["error"]
         if ((code is not None and type(code) is not int) or not isinstance(raw, str)
                 or len(raw) > ((OUTPUT_LIMIT + 2) // 3) * 4
-                or error not in (None, "timed_out", "output_limit", "unreachable")):
+                or error not in (None, "timed_out", "output_limit", "unreachable", "browser_unavailable")):
             raise ValueError("Verifier returned an invalid observation")
         try:
             body = base64.b64decode(raw, validate=True)
@@ -98,9 +125,12 @@ def evaluate(cases, observations, *, revision, digest):
             raise ValueError("Verifier returned malformed output") from exc
         if len(body) > OUTPUT_LIMIT:
             raise ValueError("Verifier returned oversized output")
-        expected = case["status"] if case["kind"] == "http" else case["exit_code"]
-        assertions = [{"label": "HTTP status" if case["kind"] == "http" else "Exit code",
+        expected = case["status"] if case["kind"] == "http" else case.get("exit_code", 0)
+        label = {"http": "HTTP status", "cli": "Exit code", "browser": "Visible text"}[case["kind"]]
+        assertions = [{"label": label,
                        "expected": expected, "observed": code, "passed": code == expected}]
+        if case["kind"] == "browser":
+            assertions[0] = {"label": label, "expected": case["visible_text"], "passed": code == 0}
         if case.get("contains"):
             assertions.append({"label": "Required text", "expected": case["contains"],
                                "passed": case["contains"] in body.decode("utf-8", errors="replace")})

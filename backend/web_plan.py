@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from .acceptance import AcceptanceCase
 from .build_profiles import BUILD_PROFILES, ProfileId
+from .config import LOCAL_BROWSER_CHECKS
 from .runtime import request_model_json
 
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
@@ -46,11 +47,13 @@ class WebPlan(BaseModel):
         if self.reason is not None or not self.tasks:
             raise ValueError("A supported plan needs tasks and no blocking reason")
         tasks = {task.id: task for task in self.tasks}
-        if len(tasks) != len(self.tasks):
+        if len(tasks) != len(self.tasks) or "baseline" in tasks:
             raise ValueError("Tasks must have unique IDs")
-        case_kind = "http" if BUILD_PROFILES[self.runtime].health else "cli"
-        if any(case.task_id not in tasks or case.kind != case_kind for case in self.acceptance):
+        case_kinds = {"http", "browser"} if BUILD_PROFILES[self.runtime].health else {"cli"}
+        if any(case.task_id not in tasks or case.kind not in case_kinds for case in self.acceptance):
             raise ValueError("Executable checks must match a task and the selected runtime")
+        if sum(case.kind == "browser" for case in self.acceptance) > 2:
+            raise ValueError("Use at most two browser checks per plan")
         for task in self.tasks:
             dependencies = set(task.depends_on)
             if not dependencies.issubset(tasks) or len(dependencies) != len(task.depends_on):
@@ -60,8 +63,12 @@ class WebPlan(BaseModel):
         return self
 
 
-async def generate_web_plan(brief, *, runtime: str | None = None):
+async def generate_web_plan(brief, *, runtime: str | None = None, previous=None):
     schema = WebPlan.model_json_schema()
+    if not LOCAL_BROWSER_CHECKS:
+        items = schema["properties"]["acceptance"]["items"]
+        items["oneOf"] = [case for case in items["oneOf"] if not case["$ref"].endswith("/BrowserCase")]
+        items["discriminator"]["mapping"].pop("browser", None)
     catalog = {name: profile.description for name, profile in BUILD_PROFILES.items() if not runtime or name == runtime}
     schema["properties"]["runtime"]["enum"] = [*catalog, "unsupported"]
     messages = [
@@ -85,14 +92,21 @@ async def generate_web_plan(brief, *, runtime: str | None = None):
             "For HTTP use method, local path, expected status and expected text or a JSON field match. "
             "Use ordered HTTP steps for stateful behavior and synthetic input only. For CLI use argv and check "
             "exit code and expected stdout. A case must reference the task it tests. Do not substitute readiness "
-            "or simple HTTP 200 for a feature check. Leave browser interactions in manual checks and do not imply they ran."
+            "or simple HTTP 200 for a feature check. For interactive sites you may add up to two browser cases. "
+            "Use a local path, up to four fill-by-label or click-by-accessible-name steps, and expected visible text. "
+            "Keep other browser behaviors in manual checks. Use browser cases only when the schema includes them."
+            " For a follow-up, preserve existing features unless the new request changes them. Plan the smallest "
+            "set of edits and carry forward still-relevant acceptance checks with the new task IDs."
         )},
-        {"role": "user", "content": json.dumps({"brief": brief, "schema": schema, "build_profiles": catalog})},
+        {"role": "user", "content": json.dumps({"brief": brief, "schema": schema, "build_profiles": catalog,
+                                                **({"existing_project": previous} if previous else {})})},
     ]
     def validate(result):
         plan = WebPlan.model_validate(result)
         if plan.runtime not in schema["properties"]["runtime"]["enum"]:
             raise ValueError("The planner did not honor the requested build profile")
+        if not LOCAL_BROWSER_CHECKS and any(case.kind == "browser" for case in plan.acceptance):
+            raise ValueError("Use manual instructions for browser checks in this deployment")
         return plan
 
     result = await request_model_json(messages, schema, budget=3000)

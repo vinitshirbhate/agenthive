@@ -34,10 +34,12 @@ class SourceDraft(BaseModel):
 
     files: list[SourceFile] = Field(min_length=1, max_length=48)
 
-    def revision(self, plan, plan_revision, *, require_complete=True):
+    def revision(self, plan, plan_revision, *, require_complete=True, inherited=False):
         profile = BUILD_PROFILES[plan["runtime"]]
         entry, extensions = profile.entry, profile.extensions
         task_ids = {task["id"] for task in plan["tasks"]}
+        if inherited:
+            task_ids.add("baseline")
         files = sorted(self.files, key=lambda file: file.path)
         paths = set()
         directories = set()
@@ -67,6 +69,19 @@ class SourceDraft(BaseModel):
             raise ValueError("The source draft is missing required files for its runtime")
         result = {"runtime": plan["runtime"], "entry": entry, "plan_revision": plan_revision, "files": records}
         return {**result, "digest": hashlib.sha256(encoded(result)).hexdigest()}
+
+
+def inherited_files(record):
+    if not record:
+        return {}
+    return {file["path"].casefold(): {**file, "task_id": "baseline"} for file in record["files"]}
+
+
+def finalize_files(files, plan, revision, *, inherited=False):
+    draft = SourceDraft.model_validate({"files": [
+        {key: file[key] for key in ("path", "task_id", "content")} for file in files
+    ]})
+    return draft.revision(plan, revision, inherited=inherited)
 
 
 async def generate_source(brief, plan):

@@ -10,7 +10,8 @@
 - [x] **Local parallel build swarm.** Revision `004` stores the approved task graph, marketplace decisions, assignments, and content-addressed handoffs. The local worker runs up to three independent Codex sessions and checks the merged revision in a separate sandbox. The plan screen shows agents, decision evidence, and handoff files.
 - [ ] **Swarm follow-up.** Add addressed questions and replies, decline and reranking, hosted assignment leases, and independent functional checks that can trigger targeted repair.
 - [x] **Independent local HTTP and CLI checks.** Revision `005` persists results for the approved executable suite and exact source digest. Failed candidates cannot replace the accepted revision or gain export access.
-- [ ] **Verification follow-up and delivery.** Add browser interaction checks, scoped repair, private previews, revision comparison and rollback.
+- [x] **Local preview and revision workflow.** Migration `006` adds owner-authorized previews, exact-revision export, source diffs, rollback, and follow-up builds from saved files. A failed run can produce a new approval-gated repair plan that retains the approved executable checks.
+- [ ] **Product follow-up.** Extend browser test coverage, add autonomous repair and file deletions during edits, and expand beyond the built-in JavaScript, Python, and Go runtime profiles.
 - [ ] **Agent makers and hosting.** Publish tested agent versions using the managed runtime, add approved test integrations, then verify Upstash and approved hosted per-user ChatGPT authorization before enabling hosted execution. Pricing and billing are deferred.
 
 ## Product roadmap — hosted AgentHive and extensible project builds
@@ -79,7 +80,7 @@ Depends on M8 for an individual build and M9 for the full swarm acceptance test.
 - [ ] **M10.1 — Assemble one immutable source revision.** Record file digests, task ownership, and a validated run manifest covering dependencies, build, start, port, and readiness. Verify every submitted file maps to a task and a clean checkout builds with the recorded profile.
   **Source draft implemented.** The approval-gated web source API records a content-addressed snapshot, entry point, plan revision, and attribution by planned task. The frontend can inspect its text files. The old Docker readiness command was retired with the container pilot. The full run manifest, agent submissions, and live isolated execution remain open.
 - [ ] **M10.2 — Independently verify the generated app.** Run the approved brief’s acceptance checks against the assembled app outside the worker’s control. Verify a deliberately incorrect submission fails and cannot gain success credit or be marked delivered.
-- [ ] **M10.3 — Open the working preview.** Launch the accepted revision in a credential-free environment on a separate origin. Show Starting, Ready, Failed, and Expired with actionable feedback. Verify the owner can use the site before download, another test user cannot open its preview URL, and an expired preview can relaunch from saved source.
+- [x] **M10.3 — Open the working preview locally.** The loopback gateway launches the saved revision in a credential-free sandbox, allows access through an owner-issued single-use ticket, and revokes access on close or expiration. Verified content and sandbox cleanup against live Docker. Tested denial for another account and ticket replay through the API.
 - [ ] **M10.4 — Inspect and export the same revision.** Offer **Open preview**, **Inspect files**, **View test results**, and **Download Git bundle** together. Verify a file’s contents, attribution, preview revision, test report, and the commit in a fresh bundle clone agree.
 
 ### M11 — Prove recovery and pass the release gate

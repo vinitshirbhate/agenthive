@@ -26,7 +26,8 @@ export type Decision = {id:string; requester_id:string|null; role:string; timest
 export type AcceptanceCase = {task_id:string;title:string;contains?:string|null} & (
   {kind:"http";method:string;path:string;status:number;body?:Record<string,unknown>|null;
     json_match?:{path:(string|number)[];equals:unknown}|null}
-  | {kind:"cli";args:string[];exit_code:number});
+  | {kind:"cli";args:string[];exit_code:number}
+  | {kind:"browser";path:string;steps:{action:"fill"|"click";label:string;value?:string}[];visible_text:string});
 export type VerificationReport = {revision:number;digest:string;passed:boolean;cases:{
   task_id:string;title:string;passed:boolean;error:string|null;
   assertions:{label:string;expected:unknown;observed?:unknown;path?:(string|number)[];passed:boolean}[];
@@ -43,7 +44,9 @@ export type BuildTask = {title:string;role:keyof typeof roles;depends_on:string[
 export type BuildRun = {id:string; revision:number; status:"queued"|"running"|"cleaning"|"succeeded"|"failed"|"cancelled";
   stage:string|null; cancel_requested:boolean; message:string|null; source_digest:string|null;tasks?:Record<string,BuildTask>;
   verification?:VerificationReport|null};
-export type Project = {web_planning_enabled?:boolean; local_web_build_enabled?:boolean; local_codex_planning?:boolean; execution_enabled?:boolean; build_profiles?:string[]; draft_profiles?:string[]; id:string; brief:string; status:string; revision:number; mode:string; accepted_commit:string|null; last_sequence:number; build_run?:BuildRun|null;
+export type WebPreview = {id:string;digest:string;status:"queued"|"starting"|"ready"|"cleaning"|"expired"|"failed";
+  expires_at:number;message:string|null};
+export type Project = {web_planning_enabled?:boolean; local_web_build_enabled?:boolean; local_codex_planning?:boolean; execution_enabled?:boolean; build_profiles?:string[]; draft_profiles?:string[]; id:string; brief:string; status:string; revision:number; mode:string; accepted_commit:string|null; last_sequence:number; build_run?:BuildRun|null;web_preview?:WebPreview|null;
   created_at:string; spec:{supported?:boolean; goal?:string; currency?:string; users?:string; storage?:string; web_plan?:WebPlan; approved_revision?:number; source_draft?:SourceDraft;
   categories?:string[]; acceptance?:string[]}; decisions?:Decision[]; team?:{id:string;role:string;name:string;
   status:string;agent_id:string;attempt:number;decision_id:string;task_id:string}[];
