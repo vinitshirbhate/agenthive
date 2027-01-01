@@ -23,12 +23,26 @@ export type Candidate = {id:string;agent_id:string; name:string; score?:number; 
   evidence_id:string; parts?:Record<string,number>; matched:string[]; outcome_count:number};
 export type Decision = {id:string; requester_id:string|null; role:string; timestamp:string; policy_version:string; capabilities:string[];
   winner_id:string|null; runner_up_id:string|null; candidates:Candidate[]; weighted_differences:Record<string,number>};
-export type WebPlan = {title:string; deliverable:string; runtime:string; reason:string|null;
+export type AcceptanceCase = {task_id:string;title:string;contains?:string|null} & (
+  {kind:"http";method:string;path:string;status:number;body?:Record<string,unknown>|null;
+    json_match?:{path:(string|number)[];equals:unknown}|null}
+  | {kind:"cli";args:string[];exit_code:number});
+export type VerificationReport = {revision:number;digest:string;passed:boolean;cases:{
+  task_id:string;title:string;passed:boolean;error:string|null;
+  assertions:{label:string;expected:unknown;observed?:unknown;path?:(string|number)[];passed:boolean}[];
+}[]};
+export type WebPlan = {title:string; deliverable:string; runtime:string; reason:string|null;acceptance?:AcceptanceCase[];
   tasks:{id:string; title:string; outcome:string; role:string; skills:string[]; depends_on:string[]; checks:string[]}[]};
-export type SourceDraft = {digest:string; plan_revision:number; entry:string; runtime:string; startup_checked?:boolean; check_kind?:"http"|"command_exit";
+export type SourceDraft = {digest:string; plan_revision:number; entry:string; runtime:string; startup_checked?:boolean; functional_checked?:boolean; check_kind?:"http"|"command_exit";
   files:{path:string; task_id:string; sha256:string}[]};
+export type BuildCandidate = {id:string;version_id:string;version:string;name:string;matched:string[];score:number;
+  role_score:number;reputation:number;evidence:string;available:boolean};
+export type BuildTask = {title:string;role:keyof typeof roles;depends_on:string[];status:string;message?:string;
+  agent?:BuildCandidate;candidates?:BuildCandidate[];inputs?:{task_id:string;digest:string}[];
+  output?:{digest:string;files:string[]}};
 export type BuildRun = {id:string; revision:number; status:"queued"|"running"|"cleaning"|"succeeded"|"failed"|"cancelled";
-  stage:string|null; cancel_requested:boolean; message:string|null; source_digest:string|null};
+  stage:string|null; cancel_requested:boolean; message:string|null; source_digest:string|null;tasks?:Record<string,BuildTask>;
+  verification?:VerificationReport|null};
 export type Project = {web_planning_enabled?:boolean; local_web_build_enabled?:boolean; local_codex_planning?:boolean; execution_enabled?:boolean; build_profiles?:string[]; draft_profiles?:string[]; id:string; brief:string; status:string; revision:number; mode:string; accepted_commit:string|null; last_sequence:number; build_run?:BuildRun|null;
   created_at:string; spec:{supported?:boolean; goal?:string; currency?:string; users?:string; storage?:string; web_plan?:WebPlan; approved_revision?:number; source_draft?:SourceDraft;
   categories?:string[]; acceptance?:string[]}; decisions?:Decision[]; team?:{id:string;role:string;name:string;

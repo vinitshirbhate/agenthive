@@ -107,6 +107,20 @@ Generate and approve a plan with an available build profile. Choose **Build with
 
 Queued builds survive restarts. When a worker restarts after an interrupted build, it cleans up the two sandboxes named for that run and marks the run failed so you can retry. Cleanup is retried while Docker is unavailable. A failed or cancelled build preserves any previously saved source for the same revision.
 
+### Local marketplace swarm
+
+Apply migration `004` with the same local Alembic command, then restart the API and build worker. Seed the synthetic marketplace if the local database has no agents. Approve a general project plan and choose **Build with agent swarm**. Each approved task recruits a marketplace version and gets its own Codex sandbox. Up to three ready tasks run in parallel.
+
+Open the local build section to see each assignment, the recruitment scores, and the exact files and digests passed between tasks. Declare a dependency when one task needs to edit another task’s file. The worker blocks conflicting edits from independent tasks. QA tasks submit observations. A clean sandbox checks the assembled application’s startup before export.
+
+Interrupted swarm runs use the same restart cleanup as single-agent builds. The worker reconciles all sandboxes named for the run before it accepts another build.
+
+### Functional acceptance checks
+
+Upgrade the local database to migration `005` and restart the API and worker. Generate a new plan to see the executable checks before you approve it. HTTP checks can make ordered requests with synthetic JSON inputs, check status codes and text, and compare a JSON field. CLI checks pass arguments to the profile’s start command and check its exit code and output.
+
+The independent sandbox runs the approved checks on the assembled source. Open the build’s functional results in the plan to inspect the source digest and see which expectations matched. A failed check blocks that revision’s export. If an earlier build passed for the same plan, its bundle is still available and retains its own digest. Plans without executable checks report startup only. Browser interactions listed in the brief still need separate verification.
+
 The sandbox checks for a nonempty HTTP 200 response or a successful command exit, depending on the profile. Project-specific acceptance checks, hosted builds and interactive previews are separate milestones. This build action is restricted to local test authentication.
 
 ### Build profiles for agent makers

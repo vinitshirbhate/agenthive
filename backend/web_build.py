@@ -3,7 +3,9 @@
 import json
 import os
 import subprocess
+from pathlib import Path
 
+from .acceptance import evaluate
 from .build_profiles import BUILD_PROFILES
 from .node_toolchain import BOOTSTRAP
 from .sandboxes import DockerSandboxProvider, SandboxError, SandboxSpec, open_sandbox
@@ -77,6 +79,14 @@ with subprocess.Popen(command, cwd="candidate", stdout=subprocess.DEVNULL,
         server.kill()
 """
 
+ACCEPTANCE_PROBE = Path(__file__).with_name("acceptance_probe.py").read_text(encoding="utf-8")
+
+
+class FunctionalCheckError(SandboxError):
+    def __init__(self, report):
+        super().__init__("The generated app failed the approved functional checks.")
+        self.report = report
+
 
 def sandbox_command(command, directory="."):
     # Fixed shell script. Caller-supplied arguments are passed individually as argv.
@@ -97,7 +107,7 @@ async def prepare_toolchain(sandbox, profile):
             raise SandboxError(f"Could not set up the pinned Node.js and {manager} toolchain in Docker Sandboxes")
 
 
-async def build_web_source(brief, plan, revision, mark_stage, *, names=None):
+async def build_web_source(brief, plan, revision, mark_stage, *, names=None, on_verification=None):
     profile = BUILD_PROFILES[plan["runtime"]]
     task_ids = {task["id"] for task in plan["tasks"] if task["role"] != "qa"}
     if not task_ids:
@@ -119,7 +129,6 @@ async def build_web_source(brief, plan, revision, mark_stage, *, names=None):
     mark_stage("provisioning")
     spec = SandboxSpec("python", registries=profile.registries)
     worker_name = {"name": names[0]} if names else {}
-    verifier_name = {"name": names[1]} if names else {}
     async with open_sandbox(DockerSandboxProvider(codex=True, **kit, **worker_name), spec) as worker:
         await prepare_toolchain(worker, profile)
         mark_stage("building")
@@ -141,6 +150,17 @@ async def build_web_source(brief, plan, revision, mark_stage, *, names=None):
             raise SandboxError("Codex completed, but its source failed file, size, or task attribution validation") from error
 
     mark_stage("checking")
+    report = await verify_web_source(record, name=names[1] if names else None, cases=plan.get("acceptance"))
+    if report is not None and on_verification:
+        on_verification(report)
+    return record
+
+
+async def verify_web_source(record, *, name=None, cases=None):
+    profile = BUILD_PROFILES[record["runtime"]]
+    kit = {"kit": profile.kit} if profile.kit else {}
+    verifier_name = {"name": name} if name else {}
+    spec = SandboxSpec("python", registries=profile.registries)
     async with open_sandbox(DockerSandboxProvider(**kit, **verifier_name), spec) as verifier:
         await prepare_toolchain(verifier, profile)
         for file in record["files"]:
@@ -155,11 +175,27 @@ async def build_web_source(brief, plan, revision, mark_stage, *, names=None):
             result = await verifier.execute(sandbox_command(profile.build, "candidate"), timeout=180)
             if result.exit_code:
                 raise SandboxError("The production build failed in the fresh sandbox")
+        if cases:
+            suite = json.dumps({"start": profile.start, "health": profile.health, "cases": cases},
+                               allow_nan=False, ensure_ascii=False)
+            result = await verifier.execute(sandbox_command(("python3", "-I", "-c", ACCEPTANCE_PROBE, suite)),
+                                            timeout=105)
+            if result.exit_code == 2:
+                raise SandboxError("The app did not pass startup in the functional verifier.")
+            if result.exit_code:
+                raise SandboxError("The functional verifier could not collect observations.")
+            try:
+                report = evaluate(cases, json.loads(result.stdout), revision=record["plan_revision"],
+                                  digest=record["digest"])
+            except ValueError as error:
+                raise SandboxError("The functional verifier returned invalid observations.") from error
+            if not report["passed"]:
+                raise FunctionalCheckError(report)
+            return report
         probe_spec = json.dumps({"start": profile.start, "health": profile.health})
         result = await verifier.execute(sandbox_command(("python3", "-I", "-c", PROBE, probe_spec)), timeout=30)
         if result.exit_code:
             raise SandboxError("The independent startup check failed")
-    return record
 
 
 def export_source_bundle(data_root, record):

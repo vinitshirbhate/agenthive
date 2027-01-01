@@ -7,8 +7,10 @@
 - [ ] **Local Codex connection.** The single-user lab prompts on the first Codex action and opens Docker's browser sign-in flow. The opt-in `local-codex` model provider uses the same host-managed account for planning. Verify first-time sign-in and resume in a browser with a dedicated test account.
 - [ ] **Automatic environments.** Vue and other JavaScript or TypeScript projects can select an included Yarn web or CLI profile. Finish multi-component resolution, other package ecosystems, project-scoped installer approval, and source-only fallback.
 - [x] **Durable local build runs.** Revision `003` stores queued builds. A separate single-host worker runs them, exposes progress and cancellation, and reconciles interrupted sandboxes before taking the next job. The backend integration test covers queueing, cancellation, cleanup retry, and exact-revision export.
-- [ ] **Parallel swarm.** Add task-specific marketplace recruitment, assignment leases, concurrent isolated sessions, persisted handoffs, revision assembly, and an inspectable workspace.
-- [ ] **Verification and delivery.** Add functional acceptance tests, scoped repair, private previews, revision comparison and rollback. Keep export bound to the source digest.
+- [x] **Local parallel build swarm.** Revision `004` stores the approved task graph, marketplace decisions, assignments, and content-addressed handoffs. The local worker runs up to three independent Codex sessions and checks the merged revision in a separate sandbox. The plan screen shows agents, decision evidence, and handoff files.
+- [ ] **Swarm follow-up.** Add addressed questions and replies, decline and reranking, hosted assignment leases, and independent functional checks that can trigger targeted repair.
+- [x] **Independent local HTTP and CLI checks.** Revision `005` persists results for the approved executable suite and exact source digest. Failed candidates cannot replace the accepted revision or gain export access.
+- [ ] **Verification follow-up and delivery.** Add browser interaction checks, scoped repair, private previews, revision comparison and rollback.
 - [ ] **Agent makers and hosting.** Publish tested agent versions using the managed runtime, add approved test integrations, then verify Upstash and approved hosted per-user ChatGPT authorization before enabling hosted execution. Pricing and billing are deferred.
 
 ## Product roadmap — hosted AgentHive and extensible project builds

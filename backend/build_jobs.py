@@ -9,20 +9,24 @@ from sqlalchemy import select
 
 from .build_profiles import BUILD_PROFILES, profile_digest
 from .config import DATA, LOCAL_WEB_BUILD
-from .db import BuildRun, Project, transaction
+from .db import BuildRun, Project, SwarmRun, transaction
 from .sandboxes import DockerSandbox, SandboxError, sbx_checked
 from .services import emit
-from .web_build import build_web_source
+from .web_build import FunctionalCheckError, build_web_source
 from .web_source import save_source
+from .web_swarm import build_swarm
 
 ACTIVE = ("queued", "running", "cleaning")
 logger = logging.getLogger(__name__)
 
 
-def public_run(run):
-    return {key: getattr(run, key) for key in (
-        "id", "revision", "status", "stage", "cancel_requested", "message", "source_digest"
+def public_run(run, swarm=None):
+    result = {key: getattr(run, key) for key in (
+        "id", "revision", "status", "stage", "cancel_requested", "message", "source_digest", "verification"
     )}
+    if swarm:
+        result["tasks"] = swarm.tasks
+    return result
 
 
 def plan_error(project, revision, expected=None):
@@ -41,6 +45,11 @@ def plan_error(project, revision, expected=None):
 
 def transition(db, project, run, status, stage=None, message=None):
     run.status, run.stage, run.message = status, stage, message
+    if status in ("failed", "cancelled") and (swarm := db.get(SwarmRun, run.id)):
+        swarm.tasks = {task_id: (
+            {**task, "status": "cancelled" if status == "cancelled" else "interrupted",
+             "message": message} if task["status"] in ("running", "waiting") else task
+        ) for task_id, task in swarm.tasks.items()}
     emit(db, project, "web_build." + (stage or status), "builds",
          {"revision": run.revision, "run_id": run.id, "reason": message, "digest": run.source_digest})
 
@@ -50,13 +59,18 @@ def sandbox_names(run_id):
     return name + "-code", name + "-check"
 
 
+def swarm_names(run_id):
+    prefix = sandbox_names(run_id)[0].removesuffix("-code")
+    return tuple(f"{prefix}-task-{index}" for index in range(10))
+
+
 async def cleanup(run_id):
+    managed = set(sandbox_names(run_id) + swarm_names(run_id))
     names = await sbx_checked("ls", "--quiet")
-    for name in sandbox_names(run_id):
-        if name in names.splitlines():
-            await DockerSandbox(name).destroy()
+    for name in managed.intersection(names.splitlines()):
+        await DockerSandbox(name).destroy()
     names = await sbx_checked("ls", "--quiet")
-    if any(name in names.splitlines() for name in sandbox_names(run_id)):
+    if managed.intersection(names.splitlines()):
         raise SandboxError("Could not confirm sandbox removal")
 
 
@@ -85,6 +99,7 @@ async def work_once():
         if run is None:
             return False
         run_id = run.id
+        is_swarm = db.get(SwarmRun, run_id) is not None
         project = db.get(Project, run.project_id)
         if recover:
             if run.status == "running":
@@ -107,6 +122,18 @@ async def work_once():
             if run.stage != name and not run.cancel_requested:
                 transition(db, db.get(Project, run.project_id), run, "running", name)
 
+    def record_task(task_id, status, **details):
+        with transaction(write=True) as db:
+            run = db.get(BuildRun, run_id)
+            swarm = db.get(SwarmRun, run_id)
+            if run.cancel_requested:
+                return
+            swarm.tasks = {**swarm.tasks, task_id: {**swarm.tasks[task_id], **details, "status": status}}
+            emit(db, db.get(Project, run.project_id), "web_build.task_" + status, "builds", {
+                "run_id": run_id, "task_id": task_id, "file": swarm.tasks[task_id]["title"],
+                "name": details.get("agent", {}).get("name"), "revision": run.revision,
+            })
+
     async def monitor(task):
         while not task.done():
             await asyncio.wait({task}, timeout=1)
@@ -116,9 +143,25 @@ async def work_once():
                     break
         return await task
 
-    task = asyncio.create_task(build_web_source(brief, plan, revision, stage, names=sandbox_names(run_id)))
+    verification = None
+
+    def remember_report(report):
+        nonlocal verification
+        verification = report
+
+    options = {"on_verification": remember_report} if plan.get("acceptance") else {}
+    if is_swarm:
+        names = dict(zip((task["id"] for task in plan["tasks"]), swarm_names(run_id)))
+        names["__verifier__"] = sandbox_names(run_id)[1]
+        build = build_swarm(brief, plan, revision, project.id, names, stage, record_task, **options)
+    else:
+        build = build_web_source(brief, plan, revision, stage, names=sandbox_names(run_id), **options)
+    task = asyncio.create_task(build)
     try:
         record = await monitor(task)
+        if options and (not verification or not verification["passed"] or verification["digest"] != record["digest"]
+                        or verification["revision"] != revision):
+            raise SandboxError("The build did not return a matching functional test report.")
         with transaction(write=True) as db:
             run = db.get(BuildRun, run_id)
             project = db.get(Project, run.project_id)
@@ -132,10 +175,23 @@ async def work_once():
                 summary = {key: record[key] for key in ("runtime", "entry", "plan_revision", "digest")}
                 summary["files"] = [{key: f[key] for key in ("path", "task_id", "sha256")} for f in record["files"]]
                 summary["startup_checked"] = True
+                if verification:
+                    summary["functional_checked"] = True
+                    run.verification = verification
                 summary["check_kind"] = "http" if BUILD_PROFILES[plan["runtime"]].health else "command_exit"
                 project.spec = {**project.spec, "source_draft": summary}
                 run.source_digest = record["digest"]
-                transition(db, project, run, "succeeded", "startup_checked")
+                transition(db, project, run, "succeeded", "functional_checked" if verification else "startup_checked")
+    except FunctionalCheckError as error:
+        # The independent sandbox has already closed before this exception leaves it.
+        with transaction(write=True) as db:
+            run = db.get(BuildRun, run_id)
+            project = db.get(Project, run.project_id)
+            if run.cancel_requested:
+                transition(db, project, run, "cancelled", message="Build cancelled.")
+            else:
+                run.verification = error.report
+                transition(db, project, run, "failed", message=str(error))
     except asyncio.CancelledError:
         shutting_down = asyncio.current_task().cancelling() > 0
         if not task.done():

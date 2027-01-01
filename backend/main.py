@@ -19,7 +19,7 @@ from starlette.exceptions import HTTPException
 
 from .config import (DATA, EXECUTION_PROVIDER, FRONTEND_ORIGIN, LAB_MODE, LOCAL_AUTH, LOCAL_WEB_BUILD, MODEL_PROVIDER,
                      SUPABASE_KEY, SUPABASE_URL)
-from .db import Agent, Artifact, Assignment, BuildRun, Command, Decision, Event, Incident, Project, Task, Version, transaction, uid
+from .db import Agent, Artifact, Assignment, BuildRun, Command, Decision, Event, Incident, Project, SwarmRun, Task, Version, transaction, uid
 from .lab import assert_exportable, run_lab
 from .local_codex import connection as local_codex
 from .runtime import adapter
@@ -32,6 +32,7 @@ from .web_source import RUNTIMES, generate_source, load_source, save_source
 from .build_profiles import BUILD_PROFILES, ProfileId, profile_digest
 from .build_jobs import ACTIVE as ACTIVE_BUILD_RUN, plan_error, public_run, transition
 from .web_build import export_source_bundle
+from .web_swarm import initial_tasks
 from .sandboxes import SandboxError
 
 logger = logging.getLogger(__name__)
@@ -134,6 +135,10 @@ class Plan(Input):
 
 class Start(Input):
     revision: int = Field(ge=1)
+
+
+class BuildStart(Start):
+    swarm: bool = False
 
 
 class WebPlanRequest(Input):
@@ -255,7 +260,8 @@ def retrieve(project_id: UUID, owner: Owner):
         if LOCAL_WEB_BUILD and owner == LOCAL_OWNER:
             latest_build = db.scalar(select(BuildRun).where(BuildRun.project_id == project.id)
                                      .order_by(BuildRun.created_at.desc(), BuildRun.id.desc()).limit(1))
-        return {**project_output(project), "build_run": public_run(latest_build) if latest_build else None,
+        return {**project_output(project), "build_run": (
+                    public_run(latest_build, db.get(SwarmRun, latest_build.id)) if latest_build else None),
                 "workflow": workflow, "workflow_recorded": "workflow" in project.spec,
                 "web_planning_enabled": MODEL_PROVIDER != "replay" and (MODEL_PROVIDER != "local-codex" or owner == LOCAL_OWNER),
                 "execution_enabled": EXECUTION_PROVIDER != "disabled",
@@ -464,7 +470,7 @@ def read_web_source(project_id: UUID, owner: Owner):
 
 
 @api.post("/projects/{project_id}/web-build", status_code=202)
-def queue_web_build(project_id: UUID, body: Start, owner: Owner, key: Key = None):
+def queue_web_build(project_id: UUID, body: BuildStart, owner: Owner, key: Key = None):
     require_local_codex_owner(owner)
     with transaction(write=True) as db:
         project = owned(db, str(project_id), owner, lock=True)
@@ -476,16 +482,22 @@ def queue_web_build(project_id: UUID, body: Start, owner: Owner, key: Key = None
             active = db.scalar(select(BuildRun).where(BuildRun.project_id == project.id,
                                                      BuildRun.status.in_(ACTIVE_BUILD_RUN)))
             if active:
-                if active.revision != body.revision:
-                    fail(409, "local_web_build_busy", "Cancel the previous revision's build first.")
-                return public_run(active)
+                swarm = db.get(SwarmRun, active.id)
+                if active.revision != body.revision or bool(swarm) != body.swarm:
+                    fail(409, "local_web_build_busy", "Wait for or cancel the active build first.")
+                return public_run(active, swarm)
             run = BuildRun(id=uid(), project_id=project.id, revision=body.revision, status="queued",
                            cancel_requested=False, profile_digest=profile_digest(project.spec["web_plan"]["runtime"]))
             db.add(run)
+            swarm = None
+            if body.swarm:
+                db.flush()
+                swarm = SwarmRun(id=run.id, tasks=initial_tasks(project.spec["web_plan"]))
+                db.add(swarm)
             transition(db, project, run, "queued")
-            return public_run(run)
+            return public_run(run, swarm)
 
-        return idempotent(db, owner, f"web-build:{project_id}", key, body.model_dump(), queue)
+        return idempotent(db, owner, f"web-build:{project_id}", key, body.model_dump(exclude_defaults=True), queue)
 
 
 @api.get("/projects/{project_id}/web-build/runs/{run_id}")
@@ -496,7 +508,7 @@ def web_build_status(project_id: UUID, run_id: UUID, owner: Owner):
         run = db.get(BuildRun, str(run_id))
         if not run or run.project_id != project.id:
             fail(404, "build_run_missing", "Build run not found")
-        return public_run(run)
+        return public_run(run, db.get(SwarmRun, run.id))
 
 
 @api.post("/projects/{project_id}/web-build/runs/{run_id}/cancel")
@@ -513,7 +525,23 @@ def cancel_web_build(project_id: UUID, run_id: UUID, owner: Owner):
                 transition(db, project, run, "cancelled", message="Build cancelled before starting.")
             else:
                 emit(db, project, "web_build.cancelling", "builds", {"run_id": run.id, "revision": run.revision})
-        return public_run(run)
+        return public_run(run, db.get(SwarmRun, run.id))
+
+
+@api.get("/projects/{project_id}/web-build/runs/{run_id}/tasks/{task_id}/handoff")
+def read_build_handoff(project_id: UUID, run_id: UUID, task_id: ProfileId, owner: Owner):
+    require_local_codex_owner(owner)
+    with transaction() as db:
+        project = owned(db, str(project_id), owner)
+        run = db.get(BuildRun, str(run_id))
+        swarm = db.get(SwarmRun, run.id) if run and run.project_id == project.id else None
+        output = swarm.tasks.get(task_id, {}).get("output") if swarm else None
+        if not output:
+            fail(404, "build_handoff_missing", "No handoff was submitted for this task.")
+    try:
+        return load_source(DATA, project.id, output["digest"])
+    except (OSError, ValueError, KeyError):
+        fail(409, "build_handoff_unavailable", "The submitted handoff failed its integrity check.")
 
 
 @api.get("/projects/{project_id}/web-build/export")

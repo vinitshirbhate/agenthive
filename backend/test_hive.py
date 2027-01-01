@@ -252,6 +252,42 @@ class WebPlannerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WebSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_executable_acceptance_checks_evaluate_observed_behavior(self):
+        import base64
+        from .acceptance import HttpCase, CliCase, evaluate
+
+        base = {"task_id": "inventory", "title": "Read inventory"}
+        http = HttpCase.model_validate({**base, "kind": "http", "method": "GET", "path": "/items", "status": 200,
+                                      "json_match": {"path": [0, "count"], "equals": 1}}).model_dump()
+        cli = CliCase.model_validate({**base, "kind": "cli", "args": ["items"], "exit_code": 0,
+                                     "contains": "Watering can"}).model_dump()
+
+        def observe(code, raw):
+            return {"code": code, "body": base64.b64encode(raw).decode(), "error": None}
+
+        passing = evaluate([http, cli], [observe(200, b'[{"count":1}]'), observe(0, b"Watering can")],
+                           revision=2, digest="fixture")
+        self.assertTrue(passing["passed"])
+        wrong = evaluate([http], [observe(200, b'[{"count":true}]')], revision=2, digest="fixture")
+        self.assertFalse(wrong["passed"])
+        self.assertTrue(wrong["cases"][0]["assertions"][0]["passed"])
+        self.assertFalse(wrong["cases"][0]["assertions"][1]["passed"])
+        with self.assertRaises(ValueError):
+            HttpCase.model_validate({**http, "path": "//other.example/items"})
+
+    async def test_swarm_assembly_requires_a_dependency_to_edit_an_existing_file(self):
+        from .sandboxes import SandboxError
+        from .web_swarm import assemble
+
+        plan = {"tasks": [{"id": "first"}, {"id": "second"}]}
+        original = {"path": "index.html", "task_id": "first", "content": "# First"}
+        edited = {**original, "task_id": "second", "content": "# Second"}
+        submissions = {"first": ({"files": [original]}, {}), "second": ({"files": [edited]}, {})}
+        with self.assertRaisesRegex(SandboxError, "Conflicting changes"):
+            assemble(plan, submissions, submissions.keys())
+        submissions["second"] = ({"files": [edited]}, {"index.html": original})
+        self.assertEqual(assemble(plan, submissions, submissions.keys()), {"index.html": edited})
+
     async def test_yarn_profile_requires_and_preserves_yarn_lock(self):
         from .web_source import SourceDraft
 
@@ -419,6 +455,122 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.aclose()
         engine.dispose()
+
+    async def test_failed_functional_checks_block_export_and_preserve_previous_verified_source(self):
+        from unittest.mock import AsyncMock, patch
+        from .acceptance import evaluate
+        from .build_jobs import work_once
+        from .web_build import FunctionalCheckError
+        from .web_plan import WebPlan
+        from .web_source import SourceDraft
+
+        brief = "Build a synthetic garden inventory page"
+        project = await self.post("/projects", {"brief": brief})
+        path = f"/projects/{project['id']}"
+        plan = WebPlan.model_validate({
+            "title": "Garden", "deliverable": "Inventory page", "runtime": "static", "reason": None,
+            "tasks": [{"id": "page", "title": "Inventory", "outcome": "Show watering can",
+                       "role": "frontend", "skills": ["html"], "depends_on": [], "checks": ["Shows item"]}],
+            "acceptance": [{"kind": "http", "task_id": "page", "title": "Shows watering can",
+                            "method": "GET", "path": "/", "status": 200, "contains": "Watering can"}],
+        })
+
+        async def fake_build(_brief, plan, revision, _stage, *, names, on_verification):
+            import base64
+
+            content = "<p>Watering can</p>" if runner.await_count == 2 else "<p>Wrong item</p>"
+            record = SourceDraft(files=[dict(path="index.html", task_id="page", content=content)]).revision(plan, revision)
+            observation = {"code": 200, "body": base64.b64encode(content.encode()).decode(), "error": None}
+            report = evaluate(plan["acceptance"], [observation], revision=revision, digest=record["digest"])
+            if not report["passed"]:
+                raise FunctionalCheckError(report)
+            on_verification(report)
+            return record
+
+        with patch("backend.main.MODEL_PROVIDER", "ollama"), patch("backend.main.LOCAL_WEB_BUILD", True), \
+                patch("backend.main.generate_web_plan", new=AsyncMock(return_value=plan)), \
+                patch("backend.build_jobs.build_web_source", new=AsyncMock(side_effect=fake_build)) as runner:
+            planned = await self.post(path + "/web-plan", {"brief": brief, "revision": project["revision"]})
+            args = {"revision": planned["revision"]}
+            await self.post(path + "/web-plan/approve", args)
+            states = []
+            for expected in ("failed", "succeeded", "failed"):
+                run = await self.post(path + "/web-build", args, expected=202)
+                await work_once()
+                state = await self.get(path + "/web-build/runs/" + run["id"])
+                self.assertEqual(state["status"], expected)
+                self.assertEqual(state["verification"]["passed"], expected == "succeeded")
+                states.append(state)
+            self.assertEqual(states[1]["source_digest"], states[1]["verification"]["digest"])
+            self.assertIsNone(states[-1]["source_digest"])
+            export = "/api/v1" + path + "/web-build/export"
+            self.assertEqual((await self.client.get(export, params={"digest": states[0]["verification"]["digest"]})).status_code, 409)
+            self.assertEqual((await self.client.get(export, params={"digest": states[1]["source_digest"]})).status_code, 200)
+
+    async def test_local_swarm_runs_parallel_tasks_and_persists_handoff(self):
+        from unittest.mock import AsyncMock, patch
+        from .build_jobs import work_once
+        from .web_plan import WebPlan
+        from .web_source import SourceDraft, load_source
+
+        brief = "Build a synthetic community garden inventory"
+        project = await self.post("/projects", {"brief": brief})
+        path = f"/projects/{project['id']}"
+        jobs = [
+            ("server", "backend_lead", [], "app.py"),
+            ("interface", "frontend", [], "index.html"),
+            ("review", "qa", ["server", "interface"], "qa/review.md"),
+        ]
+        plan = WebPlan(title="Garden", deliverable="Inventory", runtime="python-web", reason=None, tasks=[
+            dict(id=task_id, title=task_id, outcome="Produce " + file, role=role, skills=["forms"],
+                 depends_on=dependencies, checks=["File exists"])
+            for task_id, role, dependencies, file in jobs
+        ])
+        started = set()
+        concurrent = asyncio.Event()
+        names, versions = set(), set()
+
+        async def code(_brief, spec, revision, task, agent, inputs, name):
+            task_id = task["id"]
+            self.assertNotIn(name, names)
+            names.add(name)
+            versions.add(agent["version_id"])
+            started.add(task_id)
+            if task_id == "review":
+                self.assertEqual(set(inputs), {"app.py", "index.html"})
+            else:
+                if {"server", "interface"} <= started:
+                    concurrent.set()
+                await asyncio.wait_for(concurrent.wait(), 2)
+            file = next(file for job, _, _, file in jobs if job == task_id)
+            return SourceDraft(files=[dict(path=file, task_id=task_id, content="# synthetic fixture")]).revision(
+                spec, revision, require_complete=False)
+
+        with patch("backend.main.MODEL_PROVIDER", "ollama"), patch("backend.main.LOCAL_WEB_BUILD", True), \
+                patch("backend.main.generate_web_plan", new=AsyncMock(return_value=plan)), \
+                patch("backend.web_swarm.code_task", new=AsyncMock(side_effect=code)), \
+                patch("backend.web_swarm.verify_web_source", new=AsyncMock()) as verify:
+            planned = await self.post(path + "/web-plan", {"brief": brief, "revision": project["revision"]})
+            args = {"revision": planned["revision"]}
+            await self.post(path + "/web-plan/approve", args)
+            run = await self.post(path + "/web-build", {**args, "swarm": True}, expected=202)
+            self.assertTrue(await work_once())
+            status_path = path + "/web-build/runs/" + run["id"]
+            state = await self.get(status_path)
+            self.assertEqual(state["status"], "succeeded")
+            self.assertEqual(len(versions), 3)
+            self.assertEqual(state["tasks"]["review"]["status"], "submitted")
+            self.assertEqual((await self.get(path))["build_run"], state)
+            for handoff in state["tasks"]["review"]["inputs"]:
+                upstream = load_source(DATA, project["id"], handoff["digest"])
+                self.assertEqual(upstream["files"][0]["task_id"], handoff["task_id"])
+                shown = await self.get(status_path + f"/tasks/{handoff['task_id']}/handoff")
+                self.assertEqual(shown, upstream)
+            verify.assert_awaited_once()
+            self.assertEqual(verify.await_args.args[0]["digest"], state["source_digest"])
+            response = await self.client.get("/api/v1" + status_path,
+                headers={"Authorization": "Bearer agenthive-local-isolation-test"})
+            self.assertEqual(response.status_code, 404)
 
     async def post(self, path, body, key=None, expected=None):
         response = await self.client.post("/api/v1" + path, json=body, headers={"Idempotency-Key": key or str(uuid4())})

@@ -10,7 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Field, FieldLabel } from "@/components/ui/field";
-import { active, api, Decision, LogEvent, post, Project, response, roles, statuses, supabase, WebPlan } from "@/lib/hive";
+import { active, api, BuildTask, Decision, LogEvent, post, Project, response, roles, statuses, supabase, VerificationReport, WebPlan } from "@/lib/hive";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ErrorNotice, EvidenceSheet, Status } from "./feedback";
 
@@ -28,9 +28,12 @@ const eventNames:Record<string,string> = {
   "task.started":"Task started", "repair.started":"Replacement started with retained artifacts",
   "project.paused":"Project paused", "message.sent":"Message",
   "web_build.provisioning":"Preparing coding sandbox", "web_build.building":"Codex is building", "web_build.checking":"Checking app startup",
-  "web_build.startup_checked":"Startup check passed", "web_build.failed":"Local build failed",
+  "web_build.startup_checked":"Startup check passed", "web_build.functional_checked":"Approved functional checks passed",
+  "web_build.failed":"Local build failed",
   "web_build.queued":"Build queued", "web_build.cleaning":"Cleaning up build sandboxes",
-  "web_build.cancelling":"Cancellation requested", "web_build.cancelled":"Build cancelled"
+  "web_build.cancelling":"Cancellation requested", "web_build.cancelled":"Build cancelled",
+  "web_build.recruiting":"Recruiting marketplace agents", "web_build.task_running":"Agent started task",
+  "web_build.task_submitted":"Agent submitted handoff", "web_build.task_failed":"Agent task failed"
 };
 const feature:Record<string,string> = {relevance:"Relevance",proficiency:"Proficiency",reputation:"Reputation",
   compatibility:"Compatibility",collaboration:"Collaboration",capacity:"Capacity"};
@@ -292,6 +295,17 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
             : eventNames["web_build." + (project.build_run.stage ?? project.build_run.status)] ?? project.build_run.status}</p>
           <p className="muted mono">Run {project.build_run.id} · Plan revision {project.build_run.revision}</p>
           {project.build_run.message && <p>{project.build_run.message}</p>}
+          {project.build_run.verification && <FunctionalResults report={project.build_run.verification}/>}
+          {project.build_run.tasks && <SwarmTasks tasks={project.build_run.tasks} inspect={async (taskId,source)=>{
+            try {
+              const handoff=await api<{digest:string;files:{path:string;content:string}[]}>(
+                `${path}/web-build/runs/${project.build_run!.id}/tasks/${taskId}/handoff`,token);
+              show("Task handoff",<div className="evidence-stack">
+                <p>{project.build_run!.tasks?.[taskId]?.title} · <span className="mono">{handoff.digest.slice(0,8)}</span></p>
+                {handoff.files.map(file=><details key={file.path}><summary>{file.path}</summary><pre className="mono break">{file.content}</pre></details>)}
+              </div>,source);
+            } catch (error) {setError((error as Error).message);}
+          }}/>}
           {project.local_web_build_enabled && ["queued","running"].includes(project.build_run.status) &&
             !project.build_run.cancel_requested &&
             <Button variant="outline" disabled={busy}
@@ -302,11 +316,17 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
             || project.draft_profiles?.includes(project.spec.web_plan.runtime)) &&
           <section className="evidence-stack">
             <h3>Project source</h3>
-            {project.local_web_build_enabled && project.build_profiles?.includes(project.spec.web_plan.runtime) && <Button
-              disabled={busy || ["queued","running","cleaning"].includes(project.build_run?.status ?? "")}
-              onClick={()=>void command("web-build",{revision:project.revision})}>Build with local Codex</Button>}
+            {project.local_web_build_enabled && project.build_profiles?.includes(project.spec.web_plan.runtime) &&
+              <div className="toolbar">
+                <Button disabled={busy || ["queued","running","cleaning"].includes(project.build_run?.status ?? "")}
+                  onClick={()=>void command("web-build",{revision:project.revision,swarm:true})}>Build with agent swarm</Button>
+                <Button variant="outline" disabled={busy || ["queued","running","cleaning"].includes(project.build_run?.status ?? "")}
+                  onClick={()=>void command("web-build",{revision:project.revision})}>Build with one agent</Button>
+              </div>}
             {project.spec.source_draft ? <>
-              <p className="muted">{project.spec.source_draft.files.length} files · {project.spec.source_draft.startup_checked
+              <p className="muted">{project.spec.source_draft.files.length} files · {project.spec.source_draft.functional_checked
+                ? "Approved functional checks passed."
+                : project.spec.source_draft.startup_checked
                 ? project.spec.source_draft.check_kind==="command_exit"
                   ? "Command completed. Features unverified." : "Startup check passed. Features unverified."
                 : "Unverified draft"}</p>
@@ -351,6 +371,52 @@ export function ProjectView({id,section,token}:{id:string;section:string;token:s
   </main>;
 }
 
+function SwarmTasks({tasks,inspect}:{tasks:Record<string,BuildTask>;inspect:(id:string,source:HTMLElement)=>void}) {
+  return <ol className="plain-list">{Object.entries(tasks).map(([id,task])=><li key={id} className="panel padded evidence-stack">
+    <h4>{task.title}</h4>
+    <p>{task.agent?.name ?? roles[task.role]} · <Status value={task.status}/></p>
+    {task.message && <p>{task.message}</p>}
+    {task.status==="waiting" && task.depends_on.length>0 &&
+      <p className="muted">After {task.depends_on.map(key=>tasks[key]?.title ?? key).join(", ")}</p>}
+    {!!task.inputs?.length && <p className="muted">Received {task.inputs.map(({task_id,digest})=>
+      <Button key={task_id} variant="ghost" size="sm" onClick={event=>inspect(task_id,event.currentTarget)}>
+        {tasks[task_id]?.title ?? task_id} · {digest.slice(0,8)}
+      </Button>)}</p>}
+    {task.output && <div className="toolbar">
+      <p className="muted">Submitted {task.output.files.join(", ")} · <span className="mono">{task.output.digest.slice(0,8)}</span></p>
+      <Button variant="outline" size="sm" onClick={event=>inspect(id,event.currentTarget)}>Inspect handoff</Button>
+    </div>}
+    {task.agent && <details>
+      <summary>Why {task.agent.name}?</summary>
+      <p>Highest available score for {roles[task.role]}. {task.agent.matched.length
+        ? `Matched skills include ${task.agent.matched.join(", ")}.` : "Selected using role evidence and reputation."}</p>
+      <p className="muted">Scores use skill match (50%), role benchmarks (25%), and reputation (25%).</p>
+      <ul>{task.candidates?.map(candidate=><li key={candidate.version_id}>
+        {candidate.name} · {candidate.score.toFixed(1)} · {candidate.evidence}
+        {!candidate.available && " · Already working on another task"}
+      </li>)}</ul>
+    </details>}
+  </li>)}</ol>;
+}
+
+function FunctionalResults({report}:{report:VerificationReport}) {
+  const passed=report.cases.filter(check=>check.passed).length;
+  return <details open={!report.passed}>
+    <summary>{passed} of {report.cases.length} functional checks passed</summary>
+    <p className="muted">Source <code>{report.digest.slice(0,12)}</code> · Plan revision {report.revision}</p>
+    <ol className="plain-list">{report.cases.map((check,index)=><li key={index} className="evidence-stack">
+      <p><Status value={check.passed?"passed":"failed"}/> {check.title}</p>
+      {check.error && <p>{check.error.replaceAll("_"," ")}</p>}
+      <ul className="plain-list">{check.assertions.map(assertion=><li key={assertion.label}>
+        {assertion.label}{assertion.path?.length ? ` (${assertion.path.join(".")})` : ""}
+        {" · "}Expected <code>{JSON.stringify(assertion.expected)}</code>
+        {assertion.observed !== undefined && <> · Observed <code>{JSON.stringify(assertion.observed)}</code></>}
+        {" · "}{assertion.passed?"Matched":"Did not match"}
+      </li>)}</ul>
+    </li>)}</ol>
+  </details>;
+}
+
 function WebPlanReview({plan,path,approved,busy,canBuild,approve}:{plan:WebPlan;path:string;approved:boolean;busy:boolean;canBuild:boolean;approve:()=>void}) {
   const taskNames=new Map(plan.tasks.map(task=>[task.id,task.title]));
   return <div className="evidence-stack">
@@ -367,6 +433,18 @@ function WebPlanReview({plan,path,approved,busy,canBuild,approve}:{plan:WebPlan;
           <ul className="plain-list" aria-label="Acceptance checks">{task.checks.map((check,index)=><li key={index}>{check}</li>)}</ul>
         </div>
       </li>)}</ol>
+      <h4>Executable acceptance checks</h4>
+      {plan.acceptance?.length ? <ol className="plain-list">{plan.acceptance.map((check,index)=>
+        <li key={index} className="evidence-stack">
+          <strong>{check.title}</strong>
+          <p>{taskNames.get(check.task_id)} · {check.kind==="http"
+            ? `${check.method} ${check.path} → HTTP ${check.status}`
+            : `${check.args.length ? check.args.join(" ") : "No arguments"} → exit ${check.exit_code}`}</p>
+          {check.kind==="http" && check.body && <p>Input <code>{JSON.stringify(check.body)}</code></p>}
+          {check.contains && <p>Requires text <code>{check.contains}</code></p>}
+          {check.kind==="http" && check.json_match && <p>JSON field <code>{check.json_match.path.join(".") || "root"}</code>
+            {" "}equals <code>{JSON.stringify(check.json_match.equals)}</code></p>}
+        </li>)}</ol> : <p className="muted">This plan has no executable feature checks. A build can report startup only.</p>}
     </>}
     <div className="toolbar">
       <Link className="text-link" href={`${path}/brief`}>Edit brief</Link>

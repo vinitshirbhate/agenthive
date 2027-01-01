@@ -34,7 +34,7 @@ class SourceDraft(BaseModel):
 
     files: list[SourceFile] = Field(min_length=1, max_length=48)
 
-    def revision(self, plan, plan_revision):
+    def revision(self, plan, plan_revision, *, require_complete=True):
         profile = BUILD_PROFILES[plan["runtime"]]
         entry, extensions = profile.entry, profile.extensions
         task_ids = {task["id"] for task in plan["tasks"]}
@@ -63,7 +63,7 @@ class SourceDraft(BaseModel):
             directories.update(parents)
             records.append(dict(path=file.path, task_id=file.task_id, sha256=hashlib.sha256(data).hexdigest(),
                                 content=file.content))
-        if not {entry, *profile.required_files} <= {file.path for file in files}:
+        if require_complete and not {entry, *profile.required_files} <= {file.path for file in files}:
             raise ValueError("The source draft is missing required files for its runtime")
         result = {"runtime": plan["runtime"], "entry": entry, "plan_revision": plan_revision, "files": records}
         return {**result, "digest": hashlib.sha256(encoded(result)).hexdigest()}

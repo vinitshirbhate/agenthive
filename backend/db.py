@@ -181,6 +181,13 @@ class BuildRun(Base):
     message: Mapped[str | None]
     source_digest: Mapped[str | None] = mapped_column(String(64))
     profile_digest: Mapped[str] = mapped_column(String(64))
+    verification: Mapped[dict | None]
+
+
+class SwarmRun(Base):
+    __tablename__ = "swarm_runs"
+    id: Mapped[str] = mapped_column(ForeignKey("build_runs.id"), primary_key=True)
+    tasks: Mapped[dict]
 
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
